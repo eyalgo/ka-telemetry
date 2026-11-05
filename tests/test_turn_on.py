@@ -86,6 +86,36 @@ TELEMETRY_KEYS = (
 NOT_ROOT = pytest.mark.skipif(os.geteuid() == 0, reason="root reads files whatever their mode")
 
 
+@pytest.fixture
+def umask_022():
+    """Fixes the process umask at 022 for one test: the modes the tests state hold under it,
+    and the suite must not depend on the runner's."""
+    before = os.umask(0o022)
+    try:
+        yield
+    finally:
+        os.umask(before)
+
+
+@pytest.fixture
+def umask(request):
+    """Fixes the process umask at the test's parameter for one test and restores it after."""
+    before = os.umask(request.param)
+    try:
+        yield request.param
+    finally:
+        os.umask(before)
+
+
+# Umasks a user sets: none, group-writable, group-readable only, and private. Each leaves the
+# owner's own read and write bits, which the staging file needs to receive its content.
+USER_UMASKS = (0o000, 0o002, 0o027, 0o077)
+
+
+def _mode_id(mode: int | None) -> str:
+    return "absent" if mode is None else oct(mode)
+
+
 def _runtime(tmp_path: Path, *, processes=None, home: Path | None = None) -> turn_on.Runtime:
     """A runtime over real files in `tmp_path`, with its own empty home and a fixed run id."""
     home = tmp_path / "home" if home is None else home
@@ -402,6 +432,20 @@ class TestTelemetryEntry:
 def _endpoint_file(tmp_path: Path, content: str = ENDPOINT + "\n", name: str = "ep") -> str:
     (tmp_path / name).write_text(content)
     return str(tmp_path / name)
+
+
+def _staging_modes_when_opened_for_writing(monkeypatch) -> list[int]:
+    """Records the mode of each file `Files.write_bytes` opens for writing, read from its
+    descriptor before the first byte goes in; the list fills as the write runs."""
+    modes: list[int] = []
+    real_fdopen = os.fdopen
+
+    def recording_fdopen(descriptor, *args, **kwargs):
+        modes.append(stat.S_IMODE(os.fstat(descriptor).st_mode))
+        return real_fdopen(descriptor, *args, **kwargs)
+
+    monkeypatch.setattr(turn_on.os, "fdopen", recording_fdopen)
+    return modes
 
 
 def _settings_file(tmp_path: Path, content: str | bytes, name: str = "settings.json") -> str:
@@ -775,6 +819,95 @@ class TestWriteMode:
         turn_on.Files().write_bytes(str(target), b'{"a": 1}\n')
         assert stat.S_IMODE(target.stat().st_mode) == 0o600
         assert target.read_bytes() == b'{"a": 1}\n'
+
+    def test_a_publish_keeps_a_group_and_world_readable_mode(self, tmp_path, umask_022):
+        target = tmp_path / "s.json"
+        target.write_text("{}")
+        target.chmod(0o644)
+        turn_on.Files().write_bytes(str(target), b'{"a": 1}\n')
+        assert stat.S_IMODE(target.stat().st_mode) == 0o644
+        assert target.read_bytes() == b'{"a": 1}\n'
+
+    def test_a_new_settings_file_under_umask_022_ends_0644(self, tmp_path, umask_022):
+        target = tmp_path / "new.json"
+        turn_on.Files().write_bytes(str(target), b"{}\n")
+        assert stat.S_IMODE(target.stat().st_mode) == 0o644
+
+    def test_the_staging_file_is_private_when_its_content_is_written(
+        self, tmp_path, monkeypatch, umask_022
+    ):
+        target = tmp_path / "s.json"
+        target.write_text("{}")
+        target.chmod(0o600)
+        modes = _staging_modes_when_opened_for_writing(monkeypatch)
+        turn_on.Files().write_bytes(str(target), b'{"a": 1}\n')
+        assert modes == [0o600]
+        assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+    def test_the_staging_file_is_private_for_a_readable_target(
+        self, tmp_path, monkeypatch, umask_022
+    ):
+        target = tmp_path / "s.json"
+        target.write_text("{}")
+        target.chmod(0o644)
+        modes = _staging_modes_when_opened_for_writing(monkeypatch)
+        turn_on.Files().write_bytes(str(target), b'{"a": 1}\n')
+        assert modes == [0o600]
+        assert stat.S_IMODE(target.stat().st_mode) == 0o644
+
+    def test_the_staging_file_is_private_for_a_new_file(self, tmp_path, monkeypatch, umask_022):
+        target = tmp_path / "new.json"
+        modes = _staging_modes_when_opened_for_writing(monkeypatch)
+        turn_on.Files().write_bytes(str(target), b"{}\n")
+        assert modes == [0o600]
+        assert stat.S_IMODE(target.stat().st_mode) == 0o644
+
+    def test_writing_leaves_the_process_umask_as_it_was(self, tmp_path, umask_022):
+        turn_on.Files().write_bytes(str(tmp_path / "new.json"), b"{}\n")
+        after = os.umask(0o022)
+        assert after == 0o022
+
+    @pytest.mark.parametrize("umask", USER_UMASKS, indirect=True, ids=_mode_id)
+    @pytest.mark.parametrize("target_mode", [0o600, 0o644, None], ids=_mode_id)
+    def test_the_staging_file_is_0600_at_the_write_whatever_the_umask_and_the_target(
+        self, tmp_path, monkeypatch, umask, target_mode
+    ):
+        # CP-700: "mode 0600 when its content is written, whatever the umask and whatever the
+        # target's mode" — None stands for a settings file that does not exist yet.
+        target = tmp_path / "s.json"
+        if target_mode is not None:
+            target.write_text("{}")
+            target.chmod(target_mode)
+        modes = _staging_modes_when_opened_for_writing(monkeypatch)
+        turn_on.Files().write_bytes(str(target), b'{"a": 1}\n')
+        assert modes == [0o600]
+        assert target.read_bytes() == b'{"a": 1}\n'
+
+    @pytest.mark.parametrize("umask", USER_UMASKS, indirect=True, ids=_mode_id)
+    @pytest.mark.parametrize("target_mode", [0o600, 0o644], ids=_mode_id)
+    def test_an_existing_settings_file_keeps_its_mode_whatever_the_umask(
+        self, tmp_path, umask, target_mode
+    ):
+        # CP-701: a settings file that existed keeps the mode it had before; the umask, which
+        # only shapes a new file, plays no part.
+        target = tmp_path / "s.json"
+        target.write_text("{}")
+        target.chmod(target_mode)
+        turn_on.Files().write_bytes(str(target), b'{"a": 1}\n')
+        assert stat.S_IMODE(target.stat().st_mode) == target_mode
+
+    @pytest.mark.parametrize(
+        ("umask", "expected"),
+        [(0o000, 0o666), (0o002, 0o664), (0o027, 0o640), (0o077, 0o600)],
+        indirect=["umask"],
+        ids=_mode_id,
+    )
+    def test_a_new_settings_file_ends_at_0666_less_the_umask(self, tmp_path, umask, expected):
+        # CP-701: "a settings file that did not exist ends at 0o666 less the umask" — at every
+        # umask, not only 022, so neither 0o644 nor the staging file's 0o600 can stand in for it.
+        target = tmp_path / "new.json"
+        turn_on.Files().write_bytes(str(target), b"{}\n")
+        assert stat.S_IMODE(target.stat().st_mode) == expected
 
     def test_a_publish_through_a_symlink_writes_the_target_and_keeps_the_link(self, tmp_path):
         real = tmp_path / "real"

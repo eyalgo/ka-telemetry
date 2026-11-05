@@ -29,9 +29,10 @@ are kept apart; without one, labels do not exist and nothing is split by them.
 
 **A label is read in the form it was typed, not the form Claude Code delivers it.** Claude Code
 hands over each character the turn-on encoded as one NUL and the last four of its six hexadecimal
-digits, as measured on what Claude Code delivers. `_shown_value` turns that back into the typed character, once,
-and only for a label; everything that groups, selects or compares a label reads its shown value,
-and nothing downstream decodes again. A value that is not a label is compared as received.
+digits, as measured on what Claude Code delivers. `_shown_value` turns that back into the typed
+character, once, and only for a label; everything that groups, selects or compares a label reads
+its shown value, and nothing downstream decodes again. A value that is not a label is compared as
+received.
 
 **No price model, no currency.** `cost_usd` is the figure Claude Code reported; this counts it and
 prices nothing itself.
@@ -53,7 +54,7 @@ from typing import Any
 
 from ka_telemetry import stream_paths
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 EVENT_API_REQUEST = "api_request"
 EVENT_SUBAGENT_COMPLETED = "subagent_completed"
@@ -162,6 +163,17 @@ def _flatten_attributes(attrs: list[dict] | None) -> dict[str, Any]:
     return flat
 
 
+def _has_array_or_object_key(attrs: Any) -> bool:
+    """Whether any entry of the OTLP `attributes` list `attrs` is an object whose `key` is an array
+    or an object — the two kinds `_flatten_attributes` cannot use to index its map. A number,
+    boolean, string or `null` key is not one: it is read as it always was. `attrs` is `None` or
+    something a `for` loop accepts; a caller that cannot say so checks that first."""
+    return any(
+        isinstance(attr, dict) and isinstance(attr.get("key"), (list, dict))
+        for attr in attrs or []
+    )
+
+
 @dataclass(frozen=True)
 class LogRecord:
     """One OTLP log record, flattened to two attribute maps: its own, and the resource attributes
@@ -187,8 +199,64 @@ def read_log_lines(lines: list[str]) -> LogLines:
     """Parse `logs.jsonl`'s lines into flattened records. A blank line is ignored. A line that is
     not JSON, whose outer object is not a dict, or whose `body` is missing or empty (`{}` — the
     receiver's own shape for an export it had nothing to store) is skipped and counted; it never
-    stops the read of the rest. A `body` naming no `resourceLogs`, or a malformed
-    `resourceLogs`/`scopeLogs`/`logRecords` entry, is walked past rather than raised on."""
+    stops the read of the rest. A line holding a container of the wrong kind — `resourceLogs`,
+    `scopeLogs`, `logRecords` or an `attributes` list that is not an array, or a `resource` that
+    is not an object (`null` and absence read as empty) — is skipped and counted whole, once, and
+    gives none of its records. So is a line holding an attribute, of a record or of a resource,
+    whose `key` is an array or an object: it cannot index the flattened map. So is a line whose
+    `resourceLogs`, a `scopeLogs` or a `logRecords` holds an entry that is not an object, `null`
+    included, and one whose `attributes` list holds an entry that is not an object or an object
+    whose `key` is absent or `null`. A `body` naming no `resourceLogs`, and an empty or `null`
+    container, are not counted."""
+
+    def is_wrong_kind(container: Any, kind: type) -> bool:
+        return container is not None and not isinstance(container, kind)
+
+    def is_stray(entries: Any) -> bool:
+        """Whether the array `entries` (`None` reads as empty) holds an entry that is not an
+        object, `null` included."""
+        return any(not isinstance(entry, dict) for entry in entries or [])
+
+    def has_unusable_attribute(attributes: Any) -> bool:
+        """Whether the `attributes` list holds an entry that is not an object, an object whose
+        `key` is absent or `null`, or one whose `key` is an array or an object."""
+        return (
+            is_stray(attributes)
+            or any(attribute.get("key") is None for attribute in attributes or [])
+            or _has_array_or_object_key(attributes)
+        )
+
+    def has_unreadable_shape(body: dict) -> bool:
+        """Whether any container place under `body` holds the wrong kind, any array it walks
+        holds an entry that is not an object, or any attribute it visits has no usable `key`.
+        The line is accepted or rejected before any of it is flattened."""
+        resource_logs = body.get("resourceLogs")
+        if is_wrong_kind(resource_logs, list) or is_stray(resource_logs):
+            return True
+        for resource_log in resource_logs or []:
+            resource = resource_log.get("resource")
+            if is_wrong_kind(resource, dict):
+                return True
+            resource_attributes = (resource or {}).get("attributes")
+            if is_wrong_kind(resource_attributes, list):
+                return True
+            if has_unusable_attribute(resource_attributes):
+                return True
+            scope_logs = resource_log.get("scopeLogs")
+            if is_wrong_kind(scope_logs, list) or is_stray(scope_logs):
+                return True
+            for scope_log in scope_logs or []:
+                log_records = scope_log.get("logRecords")
+                if is_wrong_kind(log_records, list) or is_stray(log_records):
+                    return True
+                for log_record in log_records or []:
+                    record_attributes = log_record.get("attributes")
+                    if is_wrong_kind(record_attributes, list):
+                        return True
+                    if has_unusable_attribute(record_attributes):
+                        return True
+        return False
+
     records: list[LogRecord] = []
     skipped = 0
     for raw_line in lines:
@@ -207,18 +275,15 @@ def read_log_lines(lines: list[str]) -> LogLines:
         if not isinstance(body, dict) or not body:
             skipped += 1
             continue
+        if has_unreadable_shape(body):
+            skipped += 1
+            continue
         for resource_log in body.get("resourceLogs") or []:
-            if not isinstance(resource_log, dict):
-                continue
             resource_attrs = _flatten_attributes(
                 (resource_log.get("resource") or {}).get("attributes")
             )
             for scope_log in resource_log.get("scopeLogs") or []:
-                if not isinstance(scope_log, dict):
-                    continue
                 for log_record in scope_log.get("logRecords") or []:
-                    if not isinstance(log_record, dict):
-                        continue
                     records.append(
                         LogRecord(
                             record_attrs=_flatten_attributes(log_record.get("attributes")),
@@ -436,18 +501,12 @@ def agent_rows(
     the grouping key precisely so two records that would otherwise share a row, but disagree on a
     label, land on two rows instead of one merged (and therefore wrong) row. Raises `ValueError`
     for a prefix `check_prefix` refuses."""
+    from ka_telemetry import _stream_read
+
     validate_prefix(prefix)
     groups: dict[tuple, list[LogRecord]] = {}
     for record in api_request_records(records, where, prefix=prefix):
-        label_items = tuple(sorted(_label_attrs(record, prefix).items()))
-        key = (
-            record.record_attrs.get("session.id"),
-            record.record_attrs.get("workflow.run_id"),
-            record.record_attrs.get("query_source"),
-            record.record_attrs.get("agent.name"),
-            label_items,
-        )
-        groups.setdefault(key, []).append(record)
+        groups.setdefault(_stream_read._row_key(record, prefix), []).append(record)
 
     rows = []
     for key, group in groups.items():
@@ -503,8 +562,9 @@ class MetricPoint:
 class MetricLines:
     """`_parse_metric_lines`'s whole answer — the cost datapoints found, and how many lines could
     not be read at all. As `LogLines.skipped` does for the logs, `skipped` counts a line that is
-    not an export (not JSON, not an object, no usable `body`); a readable export that holds no cost
-    datapoint is a different fact and is not counted."""
+    not an export (not JSON, not an object, no usable `body`) and a line whose cost path or
+    datapoint attribute key cannot be read (`_cost_datapoints`); a readable export that holds no
+    cost datapoint is a different fact and is not counted."""
 
     points: tuple[MetricPoint, ...]
     skipped: int
@@ -521,12 +581,81 @@ class _ParsedMetrics:
     invalid_cost_values_by_session: dict[str, int]
 
 
+def _stops_a_loop(container: Any) -> bool:
+    """Whether `for item in container or []` raises: a truthy value that cannot be iterated, which
+    is a nonzero number or `true`. A string, an array or an object iterates (its entries are then
+    walked past unless they are objects), and a falsy value reads as empty."""
+    return bool(container) and not isinstance(container, (str, list, dict))
+
+
+def _cost_datapoints(body: dict) -> list[dict] | None:
+    """The datapoints of `body`'s `claude_code.cost.usage` metrics, in export order, or `None` when
+    the line cannot be read. It cannot be read when `resourceMetrics`, an object entry's
+    `scopeMetrics` or `metrics`, or under a cost metric `sum.dataPoints`, holds anything but an
+    array or `null` (`0`, `""`, `false` and `{}` included), or an array holding an entry that is
+    not an object, `null` included; when a cost metric's `sum` holds anything but an object or
+    `null`; when a cost datapoint's `attributes` is a list holding an entry that is not an object
+    or an object whose `key` is absent or `null`; or when such an attribute has a `key` that is
+    an array or an object, or the `attributes` are a number or `true`. The walk finishes before
+    the caller projects anything, so a defect in a later sibling removes an earlier valid one. It
+    reads the places the projection reads and no wider: a metric of another name, whatever its
+    `sum` holds, and a metric's resource are walked past, and so are a datapoint's `attributes`
+    that are not a list and did not stop the read before."""
+
+    def is_walkable(container: Any) -> bool:
+        """Whether `container` is `null` or an array of objects."""
+        return container is None or (
+            isinstance(container, list) and all(isinstance(entry, dict) for entry in container)
+        )
+
+    def has_unusable_entry(attributes: Any) -> bool:
+        return isinstance(attributes, list) and (
+            not is_walkable(attributes)
+            or any(attribute.get("key") is None for attribute in attributes)
+        )
+
+    points: list[dict] = []
+    resource_metrics = body.get("resourceMetrics")
+    if not is_walkable(resource_metrics):
+        return None
+    for resource_metric in resource_metrics or []:
+        scope_metrics = resource_metric.get("scopeMetrics")
+        if not is_walkable(scope_metrics):
+            return None
+        for scope_metric in scope_metrics or []:
+            metrics = scope_metric.get("metrics")
+            if not is_walkable(metrics):
+                return None
+            for metric in metrics or []:
+                if metric.get("name") != METRIC_COST_USAGE:
+                    continue
+                summed = metric.get("sum")
+                if summed is not None and not isinstance(summed, dict):
+                    return None
+                data_points = (summed or {}).get("dataPoints")
+                if not is_walkable(data_points):
+                    return None
+                for point in data_points or []:
+                    attributes = point.get("attributes")
+                    if (
+                        _stops_a_loop(attributes)
+                        or _has_array_or_object_key(attributes)
+                        or has_unusable_entry(attributes)
+                    ):
+                        return None
+                    points.append(point)
+    return points
+
+
 def _parse_metric_lines(lines: list[str] | None) -> _ParsedMetrics:
     """Parse `metrics.jsonl`'s lines into `claude_code.cost.usage` datapoints only — every other
     metric name is walked past — and count the lines that are not exports. `lines` of `None` (the
     file does not exist) reads as no points and none skipped. A blank line is ignored. A line that
     is not JSON, whose outer value is not an object, or whose `body` is missing, not an object or
-    empty is skipped and counted: the test `read_log_lines` applies to its own lines. Each export
+    empty is skipped and counted: the test `read_log_lines` applies to its own lines. So is a line
+    whose cost path holds a value that would stop the read, or whose cost datapoint has an attribute
+    `key` that is an array or an object (`_cost_datapoints`); it gives no point and no invalid-value
+    count. Each export
     is one delta reading (`aggregationTemporality: 1`); summing across every export, never reading
     only the last one, is `metrics_check`'s job — this function only decodes what is there. A
     point's value is its `asDouble` when that is present and not `null`, and otherwise its
@@ -550,32 +679,23 @@ def _parse_metric_lines(lines: list[str] | None) -> _ParsedMetrics:
         if not isinstance(body, dict) or not body:
             skipped += 1
             continue
-        for resource_metric in body.get("resourceMetrics") or []:
-            if not isinstance(resource_metric, dict):
-                continue
-            for scope_metric in resource_metric.get("scopeMetrics") or []:
-                if not isinstance(scope_metric, dict):
-                    continue
-                for metric in scope_metric.get("metrics") or []:
-                    if not isinstance(metric, dict) or metric.get("name") != METRIC_COST_USAGE:
-                        continue
-                    for point in (metric.get("sum") or {}).get("dataPoints") or []:
-                        if not isinstance(point, dict):
-                            continue
-                        raw_value = point.get("asDouble")
-                        if raw_value is None:
-                            raw_value = point.get("asInt")
-                        attrs = _flatten_attributes(point.get("attributes"))
-                        session_id = attrs.get("session.id")
-                        if (
-                            session_id is not None
-                            and raw_value is not None
-                            and _number_or_none(raw_value) is None
-                        ):
-                            invalid_by_session[session_id] = (
-                                invalid_by_session.get(session_id, 0) + 1
-                            )
-                        points.append(MetricPoint(attrs=attrs, value=float(as_number(raw_value))))
+        cost_datapoints = _cost_datapoints(body)
+        if cost_datapoints is None:
+            skipped += 1
+            continue
+        for point in cost_datapoints:
+            raw_value = point.get("asDouble")
+            if raw_value is None:
+                raw_value = point.get("asInt")
+            attrs = _flatten_attributes(point.get("attributes"))
+            session_id = attrs.get("session.id")
+            if (
+                session_id is not None
+                and raw_value is not None
+                and _number_or_none(raw_value) is None
+            ):
+                invalid_by_session[session_id] = invalid_by_session.get(session_id, 0) + 1
+            points.append(MetricPoint(attrs=attrs, value=float(as_number(raw_value))))
     return _ParsedMetrics(
         MetricLines(points=tuple(points), skipped=skipped), invalid_by_session
     )
@@ -662,7 +782,10 @@ def metrics_check(
     across every export the points came from, never only the last. A session absent from
     `metric_points` entirely reports `metric_cost_usd=None`; one present is flagged when the two
     figures differ by more than `tolerance` (relative to the log figure, or to the metric figure
-    when the log figure is exactly zero)."""
+    when the log figure is exactly zero). Sessions come in the order
+    `_stream_read._session_sort_key` gives: text first, then numbers by value."""
+    from ka_telemetry import _stream_read
+
     log_cost_by_session: dict[str, float] = {}
     for row in rows:
         if row.session_id is None:
@@ -679,7 +802,7 @@ def metrics_check(
         metric_cost_by_session[session_id] = prior + point.value
 
     checks = []
-    for session_id in sorted(log_cost_by_session):
+    for session_id in sorted(log_cost_by_session, key=_stream_read._session_sort_key):
         log_cost = log_cost_by_session[session_id]
         metric_cost = metric_cost_by_session.get(session_id)
         if metric_cost is None:
@@ -780,7 +903,9 @@ def subagent_rows(records: tuple[LogRecord, ...]) -> tuple[SubagentRow, ...]:
                 total_tool_uses_invalid=invalid.get("total_tool_uses", 0),
             )
         )
-    return tuple(sorted(rows, key=lambda r: (r.session_id or "", r.agent_type or "")))
+    from ka_telemetry import _stream_read
+
+    return tuple(sorted(rows, key=_stream_read._subagent_sort_key))
 
 
 # ── `--compare ATTR A B` ─────────────────────────────────────────────────────
@@ -789,31 +914,34 @@ def subagent_rows(records: tuple[LogRecord, ...]) -> tuple[SubagentRow, ...]:
 @dataclass(frozen=True)
 class CompareTotals:
     """The four token classes, `cost_usd` and `duration_ms`, summed over one `--compare` group's
-    `api_request` records — the same figures `AgentRow` sums, over a different grouping."""
+    `api_request` records — the same figures `AgentRow` sums, over a different grouping. A figure
+    is `None` when it could not be added up across sessions and the report leaves it out; that is
+    never a zero, and `agents`'s default reading never makes one."""
 
-    input_tokens: int | float = 0
-    output_tokens: int | float = 0
-    cache_read_tokens: int | float = 0
-    cache_creation_tokens: int | float = 0
-    cost_usd: int | float = 0.0
-    duration_ms: int | float = 0
+    input_tokens: int | float | None = 0
+    output_tokens: int | float | None = 0
+    cache_read_tokens: int | float | None = 0
+    cache_creation_tokens: int | float | None = 0
+    cost_usd: int | float | None = 0.0
+    duration_ms: int | float | None = 0
 
 
 @dataclass(frozen=True)
 class CompareGroup:
     """One side of a `--compare` — the attribute value it matched, how many runs it covers, its
-    summed totals, and each of those totals' mean per run. `mean_cost_per_run` is
-    `mean_per_run.cost_usd`, kept by name because the `B − A` and `B / A` figures are taken on
-    it. `invalid_values` is, per summed field, how many of the side's own records carried a value
-    for it that was not a number — only positive counts are kept, and a missing key reads as 0.
-    It takes part in equality but not in the hash, so a side stays hashable as it was before the
-    counts: two equal sides still hash alike, because they agree on every field the hash reads."""
+    summed totals, and each of those totals' mean per run; a total that is `None` has a mean that
+    is `None`. `mean_cost_per_run` is `mean_per_run.cost_usd`, kept by name because the `B − A`
+    and `B / A` figures are taken on it. `invalid_values` is, per summed field, how many of the
+    side's own records carried a value for it that was not a number — only positive counts are
+    kept, and a missing key reads as 0. It takes part in equality but not in the hash, so a side
+    stays hashable as it was before the counts: two equal sides still hash alike, because they
+    agree on every field the hash reads."""
 
     value: str
     run_count: int
     totals: CompareTotals
     mean_per_run: CompareTotals
-    mean_cost_per_run: float
+    mean_cost_per_run: float | None
     invalid_values: dict[str, int] = field(default_factory=dict, hash=False)
 
 
@@ -821,8 +949,9 @@ class CompareGroup:
 class CompareResult:
     """`compare`'s whole answer. `a`/`b` are `None` exactly when that value matched no records —
     "no runs," never a zero-filled group standing in for absence. `diff` and `ratio` are `None`
-    together whenever either side is empty; `ratio` is `None` alone when `a`'s mean is zero,
-    since dividing by it would be the exact zero-division this reader refuses."""
+    together whenever either side is empty or either side's mean cost is `None`; `ratio` is
+    `None` alone when `a`'s mean is zero, since dividing by it would be the exact zero-division
+    this reader refuses."""
 
     attr: str
     a_value: str
@@ -858,19 +987,10 @@ def _compare_group(
         cost_usd=_summed_field(matching, "cost_usd"),
         duration_ms=_summed_field(matching, "duration_ms"),
     )
-    mean_per_run = CompareTotals(
-        **{
-            figure.name: (getattr(totals, figure.name) / run_count if run_count else 0.0)
-            for figure in fields(CompareTotals)
-        }
-    )
-    return CompareGroup(
-        value=value,
-        run_count=run_count,
-        totals=totals,
-        mean_per_run=mean_per_run,
-        mean_cost_per_run=mean_per_run.cost_usd,
-        invalid_values=_invalid_value_counts(matching),
+    from ka_telemetry import _stream_read
+
+    return _stream_read._compare_group_of(
+        value, run_count, totals, _invalid_value_counts(matching)
     )
 
 
@@ -891,16 +1011,14 @@ def compare(
     prefix `check_prefix` refuses."""
     validate_prefix(prefix)
     filtered = api_request_records(records, where, prefix=prefix)
-    a = _compare_group(filtered, attr, a_value, prefix)
-    b = _compare_group(filtered, attr, b_value, prefix)
-    diff = None
-    ratio = None
-    if a is not None and b is not None:
-        diff = b.mean_cost_per_run - a.mean_cost_per_run
-        if a.mean_cost_per_run:
-            ratio = b.mean_cost_per_run / a.mean_cost_per_run
-    return CompareResult(
-        attr=attr, a_value=a_value, b_value=b_value, a=a, b=b, diff=diff, ratio=ratio
+    from ka_telemetry import _stream_read
+
+    return _stream_read._compare_result_of(
+        attr,
+        a_value,
+        b_value,
+        _compare_group(filtered, attr, a_value, prefix),
+        _compare_group(filtered, attr, b_value, prefix),
     )
 
 
@@ -943,14 +1061,35 @@ class Files:
     cannot be read."""
 
     def read_outcome(self, path: Path) -> ReadOutcome:
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError as failure:
-            return ReadOutcome(
-                state=_failed_read_state(self._presence(path)),
-                reason=failure.strerror or str(failure),
-            )
-        return ReadOutcome(state=ReadState.READ, lines=tuple(text.splitlines()))
+        # Imported here and not at module level: `_stream_read` imports this module at its top, so
+        # a module-level import back would cycle at load time. `_stream_read` is this module's own
+        # private implementation, not another reader, and the package's import-boundary test
+        # (tests/test_package.py) names it as the one package module this one may import besides
+        # `stream_paths`.
+        from ka_telemetry import _stream_read
+
+        return _stream_read._legacy_read_outcome(self, path)
+
+    def _fold_outcome(self, path: Path, new_fold: Any) -> Any:
+        """The reports' read: `path` once, a line at a time, into a fold from `new_fold()` that is
+        handed back only when the file was read to its end and closed. Private to the reader."""
+        from ka_telemetry import _stream_read  # see `read_outcome`
+
+        return _stream_read._fold_outcome(self, path, new_fold)
+
+    def fold_outcome(self, path: Path, new_fold: Any) -> Any:
+        """The line-by-line read, offered to a caller that holds no private name: `path` once, a
+        line at a time, into a fresh fold from `new_fold()`, handed back only when the file was read
+        to its end and closed. The answer is `_fold_outcome`'s, `state`, `fold` and `reason`."""
+        return self._fold_outcome(path, new_fold)
+
+    def temporary_directory(self) -> Any:
+        """A context manager whose entered value names a private scratch directory, removed when
+        the context closes on any exit; a cleanup that fails raises out of the context. The port's
+        one seam for scratch storage, so a caller's use of it can be faked."""
+        import tempfile  # only this method needs it; kept local so the facade gains no name
+
+        return tempfile.TemporaryDirectory(prefix="ka-telemetry-")
 
     def read_lines(self, path: Path) -> list[str] | None:
         outcome = self.read_outcome(path)
@@ -1053,20 +1192,13 @@ def _shown_checks(
     narrower than a session touches. The narrowed rows still decide which sessions are shown. The
     two counts of values left out follow the figure they stand beside: the request-cost count is
     taken over the same whole-session rows, and the metric count over every export."""
-    shown = {row.session_id for row in shown_rows}
-    all_rows = agent_rows(records)
-    invalid_log = _invalid_costs_by_session(all_rows)
-    return tuple(
-        SessionMetricsCheck(
-            check.session_id,
-            check.log_cost_usd,
-            check.metric_cost_usd,
-            check.within_tolerance,
-            log_cost_invalid=invalid_log.get(check.session_id, 0),
-            metric_cost_invalid=metrics.invalid_cost_values_by_session.get(check.session_id, 0),
-        )
-        for check in metrics_check(all_rows, metrics.lines.points)
-        if check.session_id in shown
+    from ka_telemetry import _stream_read
+
+    return _stream_read._shown_checks_of(
+        agent_rows(records),
+        metrics.lines.points,
+        metrics.invalid_cost_values_by_session,
+        {row.session_id for row in shown_rows},
     )
 
 
@@ -1102,43 +1234,49 @@ def read_report_result(
     `comparison` is `(ATTR, A, B)`. Raises `ValueError` for a prefix `check_prefix` refuses, before
     any file is read."""
     validate_prefix(prefix)
-    logs = reader.files.read_outcome(reader.directory / LOGS_FILE)
-    if logs.state is not ReadState.READ:
-        return ReportResult(state=logs.state, reason=logs.reason)
+    from ka_telemetry import _stream_read  # see `Files.read_outcome`
 
-    parsed = read_log_lines(logs.lines)
-    rows = _by_cost(agent_rows(parsed.records, where, prefix=prefix))
+    return _stream_read._read_report(reader, prefix=prefix, where=where, comparison=comparison)
 
-    metrics_file = reader.files.read_outcome(reader.directory / METRICS_FILE)
-    metrics = _parse_metric_lines(
-        list(metrics_file.lines) if metrics_file.state is ReadState.READ else None
-    )
-    checks = None
-    if metrics_file.state in (ReadState.READ, ReadState.NOTHING_RECEIVED):
-        checks = _shown_checks(parsed.records, rows, metrics)
 
-    compare_result = None
-    if comparison is not None:
-        attr, a_value, b_value = comparison
-        compare_result = compare(parsed.records, attr, a_value, b_value, where, prefix=prefix)
+def agent_session_matches(session_ids: tuple[str, ...], reader: Reader) -> tuple[str, ...]:
+    """The distinct ids among `session_ids`, in first-asked order, that `ka-telemetry agents
+    --where session.id=<id>` would show a row for: `logs.jsonl` read once, a line at a time, and
+    every row of every asked session built as `agents` builds it. What `agents` reads past takes
+    no asked session's place, what it leaves out takes no other session's place, and where it
+    stops the answer is the one named below:
 
-    completed = subagent_rows(parsed.records)
-    shown_completed = _shown_sessions_only(completed, rows) if where else completed
+    - A `model` or a row key (`session.id`, `workflow.run_id`, `query_source`, `agent.name`)
+      held as a list or an object is read past, as `agents` reads it past, on an asked session
+      and on any other. A structured model contributes no model and a structured key no part of
+      its row's key, so the session keeps its place. Text beside a number or a boolean in one
+      row of an asked session is not read past.
+    - A session `agents` leaves out is left out here, whether asked or not, and takes nothing
+      from the others. The reasons are `agents`'s, and they include a row that holds text beside
+      a number or a boolean, a figure of a row that cannot be added up, and finished row costs
+      that cannot be added in the order `agents` ranks them (an intermediate overflow counts,
+      even where a later negative cost would cancel it) or that add to a whole number too large
+      for a float. An unasked one stops nothing, and an asked session beside it is judged as it
+      is without it. An asked one is left out of the answer with all its rows, clean ones
+      included, whatever order its records and the asked ids come in; every other asked session
+      keeps its place and nothing is raised.
+    - A single value too large for a float can stop `agents`, and then it stops `agents` for
+      every session. The answer there is the one the lookup gave before lists and objects were
+      read past: asked sessions kept, or a raised failure, with nothing added to it. On a stream
+      holding such a value where `agents` finishes, the answer can still leave out a session
+      `agents` shows.
+    - The requests that name no session on the record are one group to `agents`, whichever
+      resource names a session for them, and the group is judged as `agents` judges it, from
+      all of its rows. A group `agents` leaves out takes away the sessions named only on the
+      resource and nothing from a session named on its records; where `agents` finishes, the
+      data failure that left it out is no failure of the lookup.
 
-    report = StreamReport(
-        rows=rows,
-        subagent_rows=shown_completed,
-        metrics_check=checks,
-        skipped_lines=parsed.skipped,
-        compare=compare_result,
-        skipped_metric_lines=metrics.lines.skipped,
-        subagents_filtered_out=bool(where and completed and not shown_completed),
-        metrics_state=metrics_file.state,
-        metrics_reason=(
-            metrics_file.reason if metrics_file.state in _FAILED_METRICS_STATES else None
-        ),
-    )
-    return ReportResult(state=ReadState.READ, report=report)
+    No ids asked reads nothing; a stream that cannot be read answers `()`. Any other failure
+    while reading, deciding or cleaning up raises, and no id comes back. Prints nothing and
+    swallows nothing."""
+    from ka_telemetry import _stream_read  # see `Files.read_outcome`
+
+    return _stream_read._agent_session_matches(session_ids, reader)
 
 
 def read_report(
@@ -1483,6 +1621,17 @@ _SECOND_LINE_FIGURES = (
     ("duration_ms", "duration_ms"),
 )
 
+# A `--compare` side's text figures: each summed field's label in the report, in `SUMMED_FIELDS`
+# order.
+_COMPARE_LABELS = (
+    ("input", "input_tokens"),
+    ("output", "output_tokens"),
+    ("cache_read", "cache_read_tokens"),
+    ("cache_creation", "cache_creation_tokens"),
+    ("cost_usd", "cost_usd"),
+    ("duration_ms", "duration_ms"),
+)
+
 INVALID_VALUES_MEMBER = "invalid_values"
 TOTAL_COST_INVALID_KEY = "total_cost_usd"
 
@@ -1506,6 +1655,71 @@ def _total_cost_invalid(rows: tuple[AgentRow, ...]) -> int:
     return sum(row.invalid_values.get("cost_usd", 0) for row in rows)
 
 
+# What names a figure group `agents` could not add up and left out: the report total, a
+# `--compare` side's figures, and a side's figures with `cost_usd` among them. Whole sentences, as
+# the lines that name a session left out are.
+_NOT_ADDED_UP = (
+    "The total cost_usd of the rows is left out of this report: "
+    "ka-telemetry could not add up their cost_usd values.",
+    "The {figures} figures of --compare side {side} are left out of this report: "
+    "ka-telemetry could not add up the side's {figures} values.",
+    "The {figures} figures of --compare side {side} are left out of this report, and so are the "
+    "{b} - {a} and {b} / {a} lines: ka-telemetry could not add up the side's {figures} values.",
+)
+
+
+def _report_total(
+    ordered: tuple[AgentRow, ...], *, omit: bool, printed_as_text: bool
+) -> int | float | None:
+    """The rows' cost, added in the order the report lists them. With `omit`, `None` when it
+    cannot be added up (the addition fails, or in text the whole number cannot be printed as a
+    float); only those two failures are read as that, and any other propagates."""
+    if not omit:
+        return _total(r.cost_usd for r in ordered)
+    try:
+        total = _total(r.cost_usd for r in ordered)
+        if printed_as_text:
+            format(total, ".6f")
+    except (OverflowError, ValueError):
+        return None
+    return total
+
+
+def _not_added_up_groups(
+    total_left_out: bool, compare_result: CompareResult | None
+) -> list[tuple[str | None, tuple[str, ...]]]:
+    """The figure groups left out, in the order they are named: the report total (side `None`),
+    then side A, then side B, each side's figures in `SUMMED_FIELDS` order. Taken by position, so
+    two sides with one value are two groups."""
+    groups: list[tuple[str | None, tuple[str, ...]]] = []
+    if total_left_out:
+        groups.append((None, ("cost_usd",)))
+    if compare_result is not None:
+        for group, value in (
+            (compare_result.a, compare_result.a_value),
+            (compare_result.b, compare_result.b_value),
+        ):
+            if group is None:
+                continue
+            figures = tuple(n for n in SUMMED_FIELDS if getattr(group.totals, n) is None)
+            if figures:
+                groups.append((value, figures))
+    return groups
+
+
+def _not_added_up_notice(
+    side: str | None, figures: tuple[str, ...], compare_result: CompareResult | None
+) -> str:
+    """The one line that names a figure group left out, by the sentence for its kind."""
+    if side is None:
+        return _NOT_ADDED_UP[0]
+    assert compare_result is not None
+    labels = ", ".join(_FIGURE_LABELS.get(name, name) for name in figures)
+    return _NOT_ADDED_UP[2 if "cost_usd" in figures else 1].format(
+        figures=labels, side=side, a=compare_result.a_value, b=compare_result.b_value
+    )
+
+
 def render(
     rows: tuple[AgentRow, ...],
     sub_rows: tuple[SubagentRow, ...],
@@ -1519,6 +1733,7 @@ def render(
     metrics_state: ReadState | None = None,
     metrics_reason: str | None = None,
     directory: Path | str | None = None,
+    omit_unaddable_totals: bool = False,
 ) -> str:
     """The human table — agent rows led by `cost_usd`, highest first, with the total stated;
     the Agent-tool agent count, always carrying `SUBAGENT_COVERAGE_NOTE`; the totals check, or a
@@ -1531,16 +1746,23 @@ def render(
     `logs.jsonl` count. With `subagents_filtered_out`, an empty completed-agents section says a
     `--where` left nothing in it, rather than that nothing was read. `metrics_state`,
     `metrics_reason` and `directory` say what reading `metrics.jsonl` came to, as `render_checks`
-    takes them."""
+    takes them. With `omit_unaddable_totals`, a `--compare` figure that is `None` is left out of
+    the lines that show it, and so are the lines that depend on a side's cost; without it such a
+    figure raises, as it always has. It also leaves out the `Total cost_usd:` line when the rows'
+    cost cannot be added up, and names each figure group left out in a line directly after the
+    first."""
     validate_prefix(prefix)
     ordered = _by_cost(rows)
-    total_cost = _total(r.cost_usd for r in ordered)
+    total_cost = _report_total(ordered, omit=omit_unaddable_totals, printed_as_text=True)
     total_cost_invalid = _total_cost_invalid(ordered)
 
     first = f"{len(ordered)} agent row(s), {skipped_lines} unreadable line(s) skipped."
     if skipped_metric_lines:
         first += " " + AGENTS_METRIC_COVERAGE.format(count=skipped_metric_lines)
     lines: list[str] = [first]
+    if omit_unaddable_totals:
+        for side, figures in _not_added_up_groups(total_cost is None, compare_result):
+            lines.append(_not_added_up_notice(side, figures, compare_result))
     for row in ordered:
         lines.append(
             f"  {_row_label(row)}  requests={row.request_count}  "
@@ -1560,7 +1782,8 @@ def render(
         if prefix is not None and row.labels:
             label_text = ", ".join(f"{k}={v}" for k, v in sorted(row.labels.items()))
             lines.append(f"    {prefix}: {label_text}")
-    lines.append(_marked(f"Total cost_usd: {total_cost:.6f}", total_cost_invalid))
+    if total_cost is not None:
+        lines.append(_marked(f"Total cost_usd: {total_cost:.6f}", total_cost_invalid))
     lines.append(COST_ESTIMATE_NOTE)
     if _shows_custom_agent(ordered, sub_rows):
         lines.append(CUSTOM_AGENT_EXPLANATION)
@@ -1590,54 +1813,58 @@ def render(
     lines.append("")
 
     if compare_result is not None:
-        lines.extend(_render_compare(compare_result))
+        lines.extend(_render_compare(compare_result, omit_unaddable_totals))
 
     return "\n".join(lines).rstrip() + "\n"
 
 
-def _compare_figures_text(figures: CompareTotals, invalid_values: dict[str, int]) -> str:
+def _compare_figures_text(
+    figures: CompareTotals, invalid_values: dict[str, int], omit_unaddable: bool
+) -> str:
     """The four token classes, `cost_usd` and `duration_ms` on one line — a summed count prints
     as the integer it is, a per-run mean to two places, and cost to six, as everywhere else. A
-    figure whose side counts invalid values for it is followed by that count."""
+    figure whose side counts invalid values for it is followed by that count. A figure that is
+    `None` is left out, with its count, when `omit_unaddable`, and the others keep their order,
+    one space apart; otherwise it raises."""
 
     def count(value: int | float) -> str:
         return str(value) if isinstance(value, int) else f"{value:.2f}"
 
-    def marked(name: str, shown: str, field_name: str) -> str:
-        return _marked(f"{name}={shown}", invalid_values.get(field_name, 0))
-
-    return " ".join(
-        (
-            marked("input", count(figures.input_tokens), "input_tokens"),
-            marked("output", count(figures.output_tokens), "output_tokens"),
-            marked("cache_read", count(figures.cache_read_tokens), "cache_read_tokens"),
-            marked("cache_creation", count(figures.cache_creation_tokens), "cache_creation_tokens"),
-            marked("cost_usd", f"{figures.cost_usd:.6f}", "cost_usd"),
-            marked("duration_ms", count(figures.duration_ms), "duration_ms"),
-        )
-    )
+    items = []
+    for label, name in _COMPARE_LABELS:
+        value = getattr(figures, name)
+        if value is None and omit_unaddable:
+            continue
+        shown = f"{value:.6f}" if name == "cost_usd" else count(value)
+        items.append(_marked(f"{label}={shown}", invalid_values.get(name, 0)))
+    return " ".join(items)
 
 
-def _render_compare(result: CompareResult) -> list[str]:
+def _render_compare(result: CompareResult, omit_unaddable: bool) -> list[str]:
     lines = [f"--compare {result.attr} {result.a_value} {result.b_value}:"]
+    cost_left_out = False
     for group, label in ((result.a, result.a_value), (result.b, result.b_value)):
         if group is None:
             lines.append(f"  {label}: no runs")
-        else:
+            continue
+        side_cost_left_out = omit_unaddable and (
+            group.totals.cost_usd is None or group.mean_cost_per_run is None
+        )
+        cost_left_out = cost_left_out or side_cost_left_out
+        first = f"  {label}: runs={group.run_count}"
+        if not side_cost_left_out:
             cost_invalid = group.invalid_values.get("cost_usd", 0)
-            lines.append(
-                f"  {label}: runs={group.run_count}  "
+            first += (
+                "  "
                 + _marked(f"mean_cost_per_run={group.mean_cost_per_run:.6f}", cost_invalid)
                 + "  "
                 + _marked(f"total_cost_usd={group.totals.cost_usd:.6f}", cost_invalid)
             )
-            lines.append(
-                f"    totals:  {_compare_figures_text(group.totals, group.invalid_values)}"
-            )
-            lines.append(
-                f"    per run: {_compare_figures_text(group.mean_per_run, group.invalid_values)}"
-            )
-    if result.diff is not None:
+        lines.append(first)
+        for heading, figures in (("totals: ", group.totals), ("per run:", group.mean_per_run)):
+            shown = _compare_figures_text(figures, group.invalid_values, omit_unaddable)
+            lines.append(f"    {heading} {shown}")
+    if result.diff is not None and not cost_left_out:
         lines.append(f"  {result.b_value} - {result.a_value} = {result.diff:.6f}")
         if result.ratio is not None:
             lines.append(f"  {result.b_value} / {result.a_value} = {result.ratio:.6f}")
@@ -1646,11 +1873,21 @@ def _render_compare(result: CompareResult) -> list[str]:
     return lines
 
 
-def _compare_group_json(group: CompareGroup | None) -> dict[str, Any] | None:
+def _compare_group_json(
+    group: CompareGroup | None, omit_unaddable: bool
+) -> dict[str, Any] | None:
     """One `--compare` side keyed for `--json` — the figures the table prints, or `None` for a
-    value that matched no runs. `invalid_values` comes last, only when a count is positive."""
+    value that matched no runs. A figure that is `None` prints as `null` with its member kept
+    when `omit_unaddable`, and raises otherwise. `invalid_values` comes last, only when a count
+    is positive."""
     if group is None:
         return None
+    if not omit_unaddable and None in (
+        *(getattr(group.totals, name) for name in SUMMED_FIELDS),
+        *(getattr(group.mean_per_run, name) for name in SUMMED_FIELDS),
+        group.mean_cost_per_run,
+    ):
+        raise TypeError("a figure that could not be added up is only left out with omit_unaddable")
     side: dict[str, Any] = {
         "run_count": group.run_count,
         "mean_cost_per_run": group.mean_cost_per_run,
@@ -1728,6 +1965,7 @@ def render_json(
     metrics_state: ReadState | None = None,
     metrics_reason: str | None = None,
     directory: Path | str | None = None,
+    omit_unaddable_totals: bool = False,
 ) -> str:
     """The machine rows — the same figures `render` prints, keyed rather than columned, and the
     cost marking as the last member. A row that left out values that were not numbers ends with an
@@ -1735,13 +1973,23 @@ def render_json(
     `total_cost_usd` straight after `total_cost_usd`; neither member exists at a count of zero.
     `skipped_metric_lines`, when given, is the first member and `metrics_file` the one after
     it; the commands always give both, as `render_checks_json` takes them. A `metrics.jsonl`
-    that could not be read leaves out `metrics_check`."""
+    that could not be read leaves out `metrics_check`. With `omit_unaddable_totals`, a `--compare`
+    figure that is `None` prints as `null`, its member kept; without it such a figure raises. It
+    also prints the rows' `total_cost_usd` as `null` when it cannot be added up, and names each
+    figure group left out in a `totals_not_added_up` member directly after `skipped_lines`."""
     validate_prefix(prefix)
     ordered = _by_cost(rows)
-    payload: dict[str, Any] = {
-        "skipped_lines": skipped_lines,
-        "total_cost_usd": _total(r.cost_usd for r in ordered),
-    }
+    total_cost = _report_total(ordered, omit=omit_unaddable_totals, printed_as_text=False)
+    payload: dict[str, Any] = {"skipped_lines": skipped_lines}
+    groups = []
+    if omit_unaddable_totals:
+        groups = _not_added_up_groups(total_cost is None, compare_result)
+    if groups:
+        payload["totals_not_added_up"] = [
+            {"compare_side": side, "figures_not_added_up": list(figures)}
+            for side, figures in groups
+        ]
+    payload["total_cost_usd"] = total_cost
     total_cost_invalid = _total_cost_invalid(ordered)
     if total_cost_invalid:
         payload[INVALID_VALUES_MEMBER] = {TOTAL_COST_INVALID_KEY: total_cost_invalid}
@@ -1757,8 +2005,8 @@ def render_json(
             "attr": compare_result.attr,
             "a_value": compare_result.a_value,
             "b_value": compare_result.b_value,
-            "a": _compare_group_json(compare_result.a),
-            "b": _compare_group_json(compare_result.b),
+            "a": _compare_group_json(compare_result.a, omit_unaddable_totals),
+            "b": _compare_group_json(compare_result.b, omit_unaddable_totals),
             "diff": compare_result.diff,
             "ratio": compare_result.ratio,
         }
@@ -1917,6 +2165,57 @@ def _print_unread_state(reader: Reader, result: ReportResult, *, as_json: bool) 
         print(payload["message"])
 
 
+# What names a session left out of a command's output, shared by `agents` and `check`. Each command
+# has its own whole sentences, for the three reasons: figures only, models only, both. A sentence
+# is never built from a noun phrase swapped in at run time.
+_FIGURE_LABELS = {
+    "input_tokens": "input",
+    "output_tokens": "output",
+    "cache_read_tokens": "cache_read",
+    "cache_creation_tokens": "cache_creation",
+}
+_AGENTS_LEFT_OUT = (
+    "Session {session}'s requests are left out of this report: "
+    "ka-telemetry could not add up their {figures} values.",
+    "Session {session}'s requests are left out of this report: "
+    "some of their models are text and some are not, so ka-telemetry could not compare them.",
+    "Session {session}'s requests are left out of this report: "
+    "ka-telemetry could not add up their {figures} values, and some of their "
+    "models are text and some are not, so it could not compare the models.",
+)
+_CHECK_LEFT_OUT = (
+    "Session {session}'s requests are left out of the totals check: "
+    "ka-telemetry could not add up their {figures} values.",
+    "Session {session}'s requests are left out of the totals check: "
+    "some of their models are text and some are not, so ka-telemetry could not compare them.",
+    "Session {session}'s requests are left out of the totals check: "
+    "ka-telemetry could not add up their {figures} values, and some of their "
+    "models are text and some are not, so it could not compare the models.",
+)
+
+
+def _left_out_notice(item: Any, sentences: tuple[str, str, str]) -> str:
+    """The one line that names a session left out, and why: the sentence of `sentences` for the
+    reasons `item` (a `_stream_read._LeftOut`) holds — figures only, models only, or both."""
+    figures = ", ".join(_FIGURE_LABELS.get(name, name) for name in item.figures_not_added_up)
+    if not item.models_not_compared:
+        sentence = sentences[0]
+    elif not item.figures_not_added_up:
+        sentence = sentences[1]
+    else:
+        sentence = sentences[2]
+    return sentence.format(session=item.session_id, figures=figures)
+
+
+def _left_out_entry(item: Any) -> dict[str, Any]:
+    """The `left_out_sessions` entry for one session left out, native `session_id` and all."""
+    return {
+        "session_id": item.session_id,
+        "figures_not_added_up": list(item.figures_not_added_up),
+        "models_not_compared": item.models_not_compared,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     """`ka-telemetry agents`: the per-agent report. A usage error exits 2, and a `--where` with no
     `=` exits 1 — both before the directory is looked at, so they hold with or without a stream."""
@@ -1929,69 +2228,741 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(_INVALID_VALUES_PREFIX_REFUSAL)
     where = _parse_where(args.where)
 
+    from ka_telemetry._stream_read import _agents_read, _LeftOut, _ModelPolicy
+
     reader = build_reader(args.dir)
     comparison = tuple(args.compare) if args.compare else None
-    result = read_report_result(reader, prefix=args.prefix, where=where, comparison=comparison)
-    report = result.report
-    if report is None:
-        _print_unread_state(reader, result, as_json=args.json)
-        return 0
+    policy = _ModelPolicy.AGENTS_JSON if args.json else _ModelPolicy.AGENTS_TEXT
 
-    shown = (
-        report.rows,
-        report.subagent_rows,
-        report.metrics_check,
-        report.skipped_lines,
-        report.compare,
-    )
-    metrics_file = {
-        "metrics_state": report.metrics_state,
-        "metrics_reason": report.metrics_reason,
-        "directory": reader.directory,
-    }
-    if args.json:
-        print(
-            render_json(
+    def printed(report: StreamReport, *, omit_unaddable_totals: bool = False) -> str:
+        """The report as the person is shown it, whole: nothing is written until it is built. With
+        `omit_unaddable_totals`, a figure across sessions that could not be added up is left out
+        and named."""
+        shown = (
+            report.rows,
+            report.subagent_rows,
+            report.metrics_check,
+            report.skipped_lines,
+            report.compare,
+        )
+        metrics_file = {
+            "metrics_state": report.metrics_state,
+            "metrics_reason": report.metrics_reason,
+            "directory": reader.directory,
+        }
+        if args.json:
+            return render_json(
                 *shown,
                 prefix=args.prefix,
                 skipped_metric_lines=report.skipped_metric_lines,
+                omit_unaddable_totals=omit_unaddable_totals,
                 **metrics_file,
             )
+        return render(
+            *shown,
+            prefix=args.prefix,
+            skipped_metric_lines=report.skipped_metric_lines,
+            subagents_filtered_out=report.subagents_filtered_out,
+            omit_unaddable_totals=omit_unaddable_totals,
+            **metrics_file,
         )
-    else:
-        print(
-            render(
-                *shown,
-                prefix=args.prefix,
-                skipped_metric_lines=report.skipped_metric_lines,
-                subagents_filtered_out=report.subagents_filtered_out,
-                **metrics_file,
-            ),
-            end="",
+
+    def with_left_out(output: str, left_out: list[_LeftOut]) -> str:
+        """`output` with the sessions left out named: lines directly under the first line in text,
+        a `left_out_sessions` member directly after `skipped_lines` in `--json`."""
+        if not args.json:
+            first, _, rest = output.partition("\n")
+            lines = "".join(f"{_left_out_notice(item, _AGENTS_LEFT_OUT)}\n" for item in left_out)
+            return first + "\n" + lines + rest
+        members = json.loads(output)
+        keys = list(members)
+        position = keys.index("skipped_lines") + 1
+        named = [_left_out_entry(item) for item in left_out]
+        return json.dumps(
+            {
+                **{key: members[key] for key in keys[:position]},
+                "left_out_sessions": named,
+                **{key: members[key] for key in keys[position:]},
+            },
+            indent=2,
         )
+
+    def with_models_not_used(output: str, sessions: tuple, after_lines: int) -> str:
+        """`output` with the sessions whose models could not be used named, each by the published
+        sentence with the session as its only placeholder: lines after the first `after_lines`
+        lines in text (the first line and the left-out lines), a `models_not_used` member directly
+        after `left_out_sessions` when that is present, otherwise after `skipped_lines`, in
+        `--json`. No model value is printed. The sentence and this composition stay local to the
+        entry point, so the module gains no name."""
+        if args.json:
+            members = json.loads(output)
+            keys = list(members)
+            after = "left_out_sessions" if "left_out_sessions" in members else "skipped_lines"
+            position = keys.index(after) + 1
+            return json.dumps(
+                {
+                    **{key: members[key] for key in keys[:position]},
+                    "models_not_used": [{"session_id": session} for session in sessions],
+                    **{key: members[key] for key in keys[position:]},
+                },
+                indent=2,
+            )
+        sentence = (
+            "Session {session}'s requests are counted in this report, but some of their models "
+            "are not text, so ka-telemetry could not use those models and does not list them."
+        )
+        lines = output.splitlines(keepends=True)
+        notices = [f"{sentence.format(session=session)}\n" for session in sessions]
+        return "".join([*lines[:after_lines], *notices, *lines[after_lines:]])
+
+    def with_row_keys_not_used(output: str, keys: tuple[str, ...], after_lines: int) -> str:
+        """`output` with the row keys ka-telemetry could not use named: one line after the first
+        `after_lines` lines in text (the first line, the left-out lines and the model lines), a
+        `row_keys_not_used` member directly after `models_not_used`, else `left_out_sessions`, else
+        `skipped_lines`, in `--json`. The words are `change_text.md`'s, and no value is printed."""
+        if args.json:
+            members = json.loads(output)
+            names = list(members)
+            after = next(
+                name
+                for name in ("models_not_used", "left_out_sessions", "skipped_lines")
+                if name in members
+            )
+            position = names.index(after) + 1
+            return json.dumps(
+                {
+                    **{name: members[name] for name in names[:position]},
+                    "row_keys_not_used": [{"key": key} for key in keys],
+                    **{name: members[name] for name in names[position:]},
+                },
+                indent=2,
+            )
+        sentence = (
+            "ka-telemetry could not use some requests' {keys}, because those values are lists or "
+            "objects rather than text; it counts those requests as if those values were absent."
+        )
+        lines = output.splitlines(keepends=True)
+        notice = sentence.format(keys=", ".join(keys))
+        return "".join([*lines[:after_lines], f"{notice}\n", *lines[after_lines:]])
+
+    def with_group_keys_not_used(
+        output: str,
+        labels: tuple[str, ...],
+        subagent_keys: tuple[str, ...],
+        metric_keys: tuple[str, ...],
+        after_lines: int,
+    ) -> str:
+        """`output` with the labels, subagent keys and metric session ka-telemetry could not use
+        named: one line each after the first `after_lines` lines in text, and a member each
+        directly after the last of `skipped_lines`, `left_out_sessions`, `models_not_used` and
+        `row_keys_not_used` that is present, in the order labels, subagent keys, metric session, in
+        `--json`. An empty place adds nothing. The words are `change_text.md`'s, and no value is
+        printed."""
+        if args.json:
+            members = json.loads(output)
+            names = list(members)
+            after = [
+                name
+                for name in (
+                    "skipped_lines",
+                    "left_out_sessions",
+                    "models_not_used",
+                    "row_keys_not_used",
+                )
+                if name in members
+            ][-1]
+            position = names.index(after) + 1
+            added = {
+                name: [{"key": key} for key in keys]
+                for name, keys in (
+                    ("labels_not_used", labels),
+                    ("subagent_keys_not_used", subagent_keys),
+                    ("metric_keys_not_used", metric_keys),
+                )
+                if keys
+            }
+            return json.dumps(
+                {
+                    **{name: members[name] for name in names[:position]},
+                    **added,
+                    **{name: members[name] for name in names[position:]},
+                },
+                indent=2,
+            )
+        label_sentence = (
+            "ka-telemetry could not use some requests' {labels} label values, because they are "
+            "lists or objects rather than text; it counts those requests as if those values were "
+            "absent, and uses no value from a request's resource in their place."
+        )
+        agent_type_sentence = (
+            "ka-telemetry could not use some subagent_completed records' agent_type, because "
+            "those values are lists or objects rather than text; it counts those records as if "
+            "those values were absent."
+        )
+        session_sentence = (
+            "ka-telemetry could not use some subagent_completed records' {keys}, because those "
+            "values are lists or objects rather than text; it counts those records as if those "
+            "values were absent, so a record whose session.id it could not use is counted under "
+            "session=None."
+        )
+        metric_sentence = (
+            "ka-telemetry could not use some claude_code.cost.usage data points' session.id, "
+            "because those values are lists or objects rather than text; those data points are in "
+            "no session's line of the totals check."
+        )
+        notices = []
+        if labels:
+            notices.append(label_sentence.format(labels=", ".join(labels)))
+        if subagent_keys:
+            has_session = "session.id" in subagent_keys
+            subagent_sentence = session_sentence if has_session else agent_type_sentence
+            notices.append(subagent_sentence.format(keys=", ".join(subagent_keys)))
+        if metric_keys:
+            notices.append(metric_sentence)
+        lines = output.splitlines(keepends=True)
+        added_lines = [f"{notice}\n" for notice in notices]
+        return "".join([*lines[:after_lines], *added_lines, *lines[after_lines:]])
+
+    def published_coverage(private: dict[str, Any]) -> dict[str, Any]:
+        """The reader's observation as the report publishes it: the four members in order, each
+        file not read with `file` then `reason`. The reader keeps no wording; the whys that are
+        not the system's own are `change_text.md`'s words, and `metrics.jsonl` beside absent logs
+        says the report looked for it, because it never went to read it."""
+        logs_absent = any(
+            entry["file"] == LOGS_FILE and entry["state"] == ReadState.NOTHING_RECEIVED.value
+            for entry in private["files_not_read"]
+        )
+        entries = []
+        for entry in private["files_not_read"]:
+            reason = entry["reason"]
+            if entry["state"] == ReadState.NOTHING_RECEIVED.value:
+                reason = "nothing was there when ka-telemetry went to read it"
+                if logs_absent and entry["file"] == METRICS_FILE:
+                    reason = "nothing was there when ka-telemetry looked for it"
+            elif entry["state"] == "not_read_without_requests":
+                reason = (
+                    "ka-telemetry did not read it, because a cost metric is only checked against "
+                    "the costs of requests, and this directory holds no requests"
+                )
+            entries.append({"file": entry["file"], "reason": reason})
+        return {
+            "files_read": private["files_read"],
+            "records_read": private["records_read"],
+            "files_not_read": entries,
+            "unreadable_lines": private["unreadable_records"],
+        }
+
+    def coverage_lines(private: dict[str, Any], published: dict[str, Any]) -> list[str]:
+        """The statement the report ends with, one string a line: the figures, the files read, one
+        line for each file not read, `logs.jsonl` first, and the verdict, which the *Nothing
+        received yet* state does not print. The words are `change_text.md`'s."""
+        not_read = {entry["file"]: entry for entry in private["files_not_read"]}
+        reasons = {entry["file"]: entry["reason"] for entry in published["files_not_read"]}
+        failed = (ReadState.UNOPENABLE.value, ReadState.UNINSPECTABLE.value)
+        lines = [
+            f"Files read: {published['files_read']}. Records read: {published['records_read']}. "
+            f"Unreadable lines: {published['unreadable_lines']}."
+        ]
+        read = [name for name in (LOGS_FILE, METRICS_FILE) if name not in not_read]
+        if len(read) == 2:
+            lines.append(
+                f"ka-telemetry read {LOGS_FILE} and {METRICS_FILE} to their end, "
+                f"so no file was left unread."
+            )
+        elif read:
+            lines.append(f"ka-telemetry read {read[0]} to its end.")
+        for name in (LOGS_FILE, METRICS_FILE):
+            if name not in not_read:
+                continue
+            if not_read[name]["state"] in failed:
+                line = f"Not read: {name} — ka-telemetry could not read it: {reasons[name]}."
+                if (
+                    name == METRICS_FILE
+                    and LOGS_FILE in not_read
+                    and not_read[LOGS_FILE]["state"] in failed
+                ):
+                    line += " Run this command again once it can be read."
+            else:
+                line = f"Not read: {name} — {reasons[name]}."
+            lines.append(line)
+        logs_state = not_read.get(LOGS_FILE, {}).get("state")
+        if logs_state != ReadState.NOTHING_RECEIVED.value:
+            if published["files_read"] == 2 and published["unreadable_lines"] == 0:
+                lines.append(
+                    "Everything the figures above come from was read, with no line unreadable."
+                )
+            else:
+                lines.append("The figures above leave out what this report could not read.")
+        return lines
+
+    def with_coverage(output: str, private: dict[str, Any]) -> str:
+        """`output` with the coverage stated after everything else: the statement as the last
+        lines in text, a `coverage` member after every other member in `--json`."""
+        published = published_coverage(private)
+        if args.json:
+            document = {**json.loads(output), "coverage": published}
+            return json.dumps(document, indent=2)
+        return output + "\n".join(coverage_lines(private, published)) + "\n"
+
+    def unread_state(private: dict[str, Any], result: ReportResult) -> None:
+        """What is printed when `logs.jsonl` could not be read: the document or the statement the
+        state always made, then the coverage."""
+        payload = _unread_state_payload(reader, result)
+        published = published_coverage(private)
+        if args.json:
+            print(json.dumps({**payload, "coverage": published}, indent=2))
+            return
+        if result.state is ReadState.NOTHING_RECEIVED:
+            head = [_no_stream_line(reader), payload["message"], *payload["checks"]]
+        else:
+            head = [payload["message"]]
+        print("\n".join([*head, *coverage_lines(private, published)]))
+
+    left_out: list[_LeftOut] = []
+    coverage: dict[str, Any] | None = None
+    models_not_used: tuple = ()
+    row_keys_not_used: tuple[str, ...] = ()
+    labels_not_used: tuple[str, ...] = ()
+    subagent_keys_not_used: tuple[str, ...] = ()
+    metric_keys_not_used: tuple[str, ...] = ()
+    with _agents_read(
+        reader,
+        prefix=args.prefix,
+        where=where,
+        comparison=comparison,
+        model_policy=policy,
+        omit_structured_row_keys=True,
+        omit_structured_group_keys=True,
+    ) as attempt:
+        try:
+            result = attempt.original()
+            output = "" if result.report is None else printed(result.report)
+        except (OverflowError, ValueError, TypeError) as failure:
+            # The report as first asked for cannot be built or printed. Whether that is a session
+            # that cannot be put together, a figure across sessions that cannot be added up, or
+            # something else that must still stop the command, is for the attempt and the
+            # report to say; with no answer the original failure is the one raised. The sessions
+            # that cannot be put together are left out first, then the figures that cannot be added
+            # up across the rest.
+            mode = "json" if args.json else "text"
+            recovery = attempt.recover(totals_mode=mode)
+            try:
+                if recovery is None:
+                    result = attempt.original(totals_mode=mode)
+                else:
+                    result = recovery.result
+                    left_out = sorted(recovery.left_out, key=lambda item: str(item.session_id))
+                output = printed(result.report, omit_unaddable_totals=True)
+            except (OverflowError, ValueError, TypeError):
+                raise failure from None
+        models_not_used = attempt.models_not_used  # the attempt is cleared when this block ends
+        row_keys_not_used = attempt.row_keys_not_used(
+            frozenset(item.session_id for item in left_out)
+        )
+        labels_not_used = attempt.labels_not_used(frozenset(item.session_id for item in left_out))
+        subagent_keys_not_used = attempt.subagent_keys_not_used
+        metric_keys_not_used = attempt.metric_keys_not_used
+        coverage = attempt.coverage()
+    if result.report is None:
+        if coverage is None:
+            _print_unread_state(reader, result, as_json=args.json)
+        else:
+            unread_state(coverage, result)
+        return 0
+    printed_lines = len(output.splitlines())
+    if left_out:
+        output = with_left_out(output, left_out)
+    if models_not_used:
+        output = with_models_not_used(output, models_not_used, 1 + len(left_out))
+    if row_keys_not_used:
+        # After the first line and every line the notices above took, counted rather than assumed
+        # one a notice: a session id is the stream's text, and may hold a line break.
+        notice_lines = len(output.splitlines()) - printed_lines
+        output = with_row_keys_not_used(output, row_keys_not_used, 1 + notice_lines)
+    if labels_not_used or subagent_keys_not_used or metric_keys_not_used:
+        notice_lines = len(output.splitlines()) - printed_lines
+        output = with_group_keys_not_used(
+            output, labels_not_used, subagent_keys_not_used, metric_keys_not_used, 1 + notice_lines
+        )
+    if coverage is not None:
+        output = with_coverage(output, coverage)
+    print(output, end="\n" if args.json else "")
     return 0
 
 
 def check_main(argv: list[str] | None = None) -> int:
-    """`ka-telemetry check`: the totals check alone, the same block `agents` prints."""
+    """`ka-telemetry check`: the totals check alone, the same block `agents` prints. A session whose
+    figures cannot be added up, or whose models cannot be compared, is left out of it and named."""
     args = _check_parser().parse_args(argv)
 
-    reader = build_reader(args.dir)
-    result = read_report_result(reader)
-    report = result.report
-    if report is None:
-        _print_unread_state(reader, result, as_json=args.json)
-        return 0
+    from ka_telemetry._stream_read import _agents_read, _ModelPolicy
 
-    shown = {
-        "skipped_metric_lines": report.skipped_metric_lines,
-        "skipped_lines": report.skipped_lines,
-        "metrics_state": report.metrics_state,
-        "metrics_reason": report.metrics_reason,
-        "directory": reader.directory,
-    }
-    if args.json:
-        print(render_checks_json(report.metrics_check, **shown))
-    else:
-        print(render_checks(report.metrics_check, **shown), end="")
+    reader = build_reader(args.dir)
+
+    def printed(report: StreamReport) -> str:
+        """The check as the person is shown it, whole: nothing is written until it is built."""
+        shown = {
+            "skipped_metric_lines": report.skipped_metric_lines,
+            "skipped_lines": report.skipped_lines,
+            "metrics_state": report.metrics_state,
+            "metrics_reason": report.metrics_reason,
+            "directory": reader.directory,
+        }
+        if args.json:
+            return render_checks_json(report.metrics_check, **shown) + "\n"
+        return render_checks(report.metrics_check, **shown)
+
+    def with_left_out(output: str, report: StreamReport, left_out: list[Any]) -> str:
+        """`output` with the sessions left out named: lines after the unreadable-line statements
+        the report's two counters say were printed, in text, and a `left_out_sessions` member
+        directly after `skipped_lines` in `--json`."""
+        if not args.json:
+            statements = bool(report.skipped_metric_lines) + bool(report.skipped_lines)
+            lines = output.splitlines(keepends=True)
+            notices = [f"{_left_out_notice(item, _CHECK_LEFT_OUT)}\n" for item in left_out]
+            return "".join([*lines[:statements], *notices, *lines[statements:]])
+        members = json.loads(output)
+        keys = list(members)
+        position = keys.index("skipped_lines") + 1
+        return (
+            json.dumps(
+                {
+                    **{key: members[key] for key in keys[:position]},
+                    "left_out_sessions": [_left_out_entry(item) for item in left_out],
+                    **{key: members[key] for key in keys[position:]},
+                },
+                indent=2,
+            )
+            + "\n"
+        )
+
+    def with_models_not_used(
+        output: str, report: StreamReport, sessions: tuple, left_out_count: int
+    ) -> str:
+        """`output` with the sessions whose models could not be used named, each by the published
+        sentence with the session as its only placeholder: lines after the unreadable-line
+        statements the report's two counters say were printed and after any left-out lines in
+        text, a `models_not_used` member directly after `left_out_sessions` when that is present,
+        otherwise after `skipped_lines`, in `--json`. No model value is printed. The sentence and
+        this composition stay local to the entry point, so the module gains no name."""
+        if args.json:
+            members = json.loads(output)
+            keys = list(members)
+            after = "left_out_sessions" if "left_out_sessions" in members else "skipped_lines"
+            position = keys.index(after) + 1
+            return (
+                json.dumps(
+                    {
+                        **{key: members[key] for key in keys[:position]},
+                        "models_not_used": [{"session_id": session} for session in sessions],
+                        **{key: members[key] for key in keys[position:]},
+                    },
+                    indent=2,
+                )
+                + "\n"
+            )
+        sentence = (
+            "Session {session}'s requests are counted in the totals check, but some of their "
+            "models are not text, so ka-telemetry could not use those models."
+        )
+        statements = bool(report.skipped_metric_lines) + bool(report.skipped_lines)
+        after_lines = statements + left_out_count
+        lines = output.splitlines(keepends=True)
+        notices = [f"{sentence.format(session=session)}\n" for session in sessions]
+        return "".join([*lines[:after_lines], *notices, *lines[after_lines:]])
+
+    def with_row_keys_not_used(
+        output: str, report: StreamReport, keys: tuple[str, ...], after_lines: int
+    ) -> str:
+        """`output` with the row keys ka-telemetry could not use named: one line after the
+        unreadable-line statements, the left-out lines and the model lines in text, a
+        `row_keys_not_used` member directly after `models_not_used`, else `left_out_sessions`, else
+        `skipped_lines`, in `--json`. The words are `change_text.md`'s, the second sentence when
+        `session.id` is among the keys, and no value is printed."""
+        if args.json:
+            members = json.loads(output)
+            names = list(members)
+            after = next(
+                name
+                for name in ("models_not_used", "left_out_sessions", "skipped_lines")
+                if name in members
+            )
+            position = names.index(after) + 1
+            return (
+                json.dumps(
+                    {
+                        **{name: members[name] for name in names[:position]},
+                        "row_keys_not_used": [{"key": key} for key in keys],
+                        **{name: members[name] for name in names[position:]},
+                    },
+                    indent=2,
+                )
+                + "\n"
+            )
+        sentence = (
+            "ka-telemetry could not use some requests' {keys}, because those values are lists or "
+            "objects rather than text; it counts those requests as if those values were absent"
+        )
+        if "session.id" in keys:
+            sentence += (
+                ", so a request whose session.id it could not use is in no session's line of "
+                "the totals check"
+            )
+        notice = (sentence + ".").format(keys=", ".join(keys))
+        statements = bool(report.skipped_metric_lines) + bool(report.skipped_lines)
+        lines = output.splitlines(keepends=True)
+        position = statements + after_lines
+        return "".join([*lines[:position], f"{notice}\n", *lines[position:]])
+
+    def with_group_keys_not_used(
+        output: str,
+        report: StreamReport,
+        subagent_keys: tuple[str, ...],
+        agent_types: tuple,
+        agent_type_sessions: tuple,
+        metric_keys: tuple[str, ...],
+        after_lines: int,
+    ) -> str:
+        """`output` with the subagent keys, the numeric agent types and the metric session
+        ka-telemetry could not use named: one line each after the unreadable-line statements and
+        the `after_lines` lines the notices above took in text, and a member each directly after
+        the last of `skipped_lines`, `left_out_sessions`, `models_not_used` and `row_keys_not_used`
+        that is present, in the order subagent keys, agent types, the session of each agent type,
+        metric session, in `--json`. `check` reads no label and prints no subagent figure, so its
+        subagent sentence makes no claim about where those records are counted. The words are
+        `change_text.md`'s. No value is printed for a key or the metric session; the agent types
+        are values, so the agent-type line prints each session and value as `agents` prints its
+        row, in the order of the rows, and the members hold each as the stream held it."""
+        if args.json:
+            members = json.loads(output)
+            names = list(members)
+            after = [
+                name
+                for name in (
+                    "skipped_lines",
+                    "left_out_sessions",
+                    "models_not_used",
+                    "row_keys_not_used",
+                )
+                if name in members
+            ][-1]
+            position = names.index(after) + 1
+            added: dict[str, list] = {}
+            if subagent_keys:
+                added["subagent_keys_not_used"] = [{"key": key} for key in subagent_keys]
+            if agent_types:
+                added["agent_types_not_used"] = list(agent_types)
+            if agent_type_sessions:
+                added["agent_type_sessions_not_used"] = [
+                    {"session_id": session_id, "agent_type": agent_type}
+                    for session_id, agent_type in agent_type_sessions
+                ]
+            if metric_keys:
+                added["metric_keys_not_used"] = [{"key": key} for key in metric_keys]
+            return (
+                json.dumps(
+                    {
+                        **{name: members[name] for name in names[:position]},
+                        **added,
+                        **{name: members[name] for name in names[position:]},
+                    },
+                    indent=2,
+                )
+                + "\n"
+            )
+        subagent_sentence = (
+            "ka-telemetry could not use some subagent_completed records' {keys}, because those "
+            "values are lists or objects rather than text."
+        )
+        agent_type_sentence = (
+            "The totals check could not use the agent_type of some subagent_completed records, "
+            "held as numbers or booleans rather than text: {agent_type_pairs}; run "
+            "`ka-telemetry agents` on the same directory to see their rows."
+        )
+        metric_sentence = (
+            "ka-telemetry could not use some claude_code.cost.usage data points' session.id, "
+            "because those values are lists or objects rather than text; those data points are in "
+            "no session's line of the totals check."
+        )
+        notices = []
+        if subagent_keys:
+            notices.append(subagent_sentence.format(keys=", ".join(subagent_keys)))
+        if agent_type_sessions:
+            shown = ", ".join(
+                f"session={session_id} agent_type={agent_type}"
+                for session_id, agent_type in agent_type_sessions
+            )
+            notices.append(agent_type_sentence.format(agent_type_pairs=shown))
+        if metric_keys:
+            notices.append(metric_sentence)
+        statements = bool(report.skipped_metric_lines) + bool(report.skipped_lines)
+        lines = output.splitlines(keepends=True)
+        position = statements + after_lines
+        added_lines = [f"{notice}\n" for notice in notices]
+        return "".join([*lines[:position], *added_lines, *lines[position:]])
+
+    def published_coverage(private: dict[str, Any]) -> dict[str, Any]:
+        """The reader's observation as the report publishes it: the four members in order, each
+        file not read with `file` then `reason`. The reader keeps no wording; the whys that are
+        not the system's own are `change_text.md`'s words, and `metrics.jsonl` beside absent logs
+        says the report looked for it, because it never went to read it."""
+        logs_absent = any(
+            entry["file"] == LOGS_FILE and entry["state"] == ReadState.NOTHING_RECEIVED.value
+            for entry in private["files_not_read"]
+        )
+        entries = []
+        for entry in private["files_not_read"]:
+            reason = entry["reason"]
+            if entry["state"] == ReadState.NOTHING_RECEIVED.value:
+                reason = "nothing was there when ka-telemetry went to read it"
+                if logs_absent and entry["file"] == METRICS_FILE:
+                    reason = "nothing was there when ka-telemetry looked for it"
+            elif entry["state"] == "not_read_without_requests":
+                reason = (
+                    "ka-telemetry did not read it, because a cost metric is only checked against "
+                    "the costs of requests, and this directory holds no requests"
+                )
+            entries.append({"file": entry["file"], "reason": reason})
+        return {
+            "files_read": private["files_read"],
+            "records_read": private["records_read"],
+            "files_not_read": entries,
+            "unreadable_lines": private["unreadable_records"],
+        }
+
+    def coverage_lines(private: dict[str, Any], published: dict[str, Any]) -> list[str]:
+        """The statement the report ends with, one string a line: the figures, the files read, one
+        line for each file not read, `logs.jsonl` first, and the verdict, which the *Nothing
+        received yet* state does not print. The words are `change_text.md`'s."""
+        not_read = {entry["file"]: entry for entry in private["files_not_read"]}
+        reasons = {entry["file"]: entry["reason"] for entry in published["files_not_read"]}
+        failed = (ReadState.UNOPENABLE.value, ReadState.UNINSPECTABLE.value)
+        lines = [
+            f"Files read: {published['files_read']}. Records read: {published['records_read']}. "
+            f"Unreadable lines: {published['unreadable_lines']}."
+        ]
+        read = [name for name in (LOGS_FILE, METRICS_FILE) if name not in not_read]
+        if len(read) == 2:
+            lines.append(
+                f"ka-telemetry read {LOGS_FILE} and {METRICS_FILE} to their end, "
+                f"so no file was left unread."
+            )
+        elif read:
+            lines.append(f"ka-telemetry read {read[0]} to its end.")
+        for name in (LOGS_FILE, METRICS_FILE):
+            if name not in not_read:
+                continue
+            if not_read[name]["state"] in failed:
+                line = f"Not read: {name} — ka-telemetry could not read it: {reasons[name]}."
+                if (
+                    name == METRICS_FILE
+                    and LOGS_FILE in not_read
+                    and not_read[LOGS_FILE]["state"] in failed
+                ):
+                    line += " Run this command again once it can be read."
+            else:
+                line = f"Not read: {name} — {reasons[name]}."
+            lines.append(line)
+        logs_state = not_read.get(LOGS_FILE, {}).get("state")
+        if logs_state != ReadState.NOTHING_RECEIVED.value:
+            if published["files_read"] == 2 and published["unreadable_lines"] == 0:
+                lines.append(
+                    "Everything the figures above come from was read, with no line unreadable."
+                )
+            else:
+                lines.append("The figures above leave out what this report could not read.")
+        return lines
+
+    def with_coverage(output: str, private: dict[str, Any]) -> str:
+        """`output` with the coverage stated after everything else: the statement as the last
+        lines in text, a `coverage` member after every other member in `--json`."""
+        published = published_coverage(private)
+        if args.json:
+            document = {**json.loads(output), "coverage": published}
+            return json.dumps(document, indent=2) + "\n"
+        return output + "\n".join(coverage_lines(private, published)) + "\n"
+
+    def unread_state(private: dict[str, Any], result: ReportResult) -> None:
+        """What is printed when `logs.jsonl` could not be read: the document or the statement the
+        state always made, then the coverage."""
+        payload = _unread_state_payload(reader, result)
+        published = published_coverage(private)
+        if args.json:
+            print(json.dumps({**payload, "coverage": published}, indent=2))
+            return
+        if result.state is ReadState.NOTHING_RECEIVED:
+            head = [_no_stream_line(reader), payload["message"], *payload["checks"]]
+        else:
+            head = [payload["message"]]
+        print("\n".join([*head, *coverage_lines(private, published)]))
+
+    left_out: list[Any] = []
+    coverage: dict[str, Any] | None = None
+    models_not_used: tuple = ()
+    row_keys_not_used: tuple[str, ...] = ()
+    subagent_keys_not_used: tuple[str, ...] = ()
+    agent_types_not_used: tuple = ()
+    agent_type_sessions_not_used: tuple = ()
+    metric_keys_not_used: tuple[str, ...] = ()
+    with _agents_read(
+        reader,
+        prefix=None,
+        where=(),
+        comparison=None,
+        model_policy=_ModelPolicy.CHECK,
+        omit_structured_row_keys=True,
+        omit_structured_group_keys=True,
+    ) as attempt:
+        try:
+            result = attempt.original()
+            output = "" if result.report is None else printed(result.report)
+        except (OverflowError, ValueError, TypeError):
+            # The check as first asked for cannot be built or printed. Whether that is a session
+            # that cannot be put together, or something else that must still stop the command, is
+            # for the attempt to say; with no answer the original failure is the one raised.
+            recovery = attempt.recover(for_check=True)
+            if recovery is None:
+                raise
+            result = recovery.result
+            output = printed(result.report)
+            left_out = sorted(recovery.left_out, key=lambda item: str(item.session_id))
+        models_not_used = attempt.models_not_used  # the attempt is cleared when this block ends
+        row_keys_not_used = attempt.row_keys_not_used(
+            frozenset(item.session_id for item in left_out)
+        )
+        subagent_keys_not_used = attempt.subagent_keys_not_used
+        agent_types_not_used = attempt.agent_types_not_used
+        agent_type_sessions_not_used = attempt.agent_type_sessions_not_used
+        metric_keys_not_used = attempt.metric_keys_not_used
+        coverage = attempt.coverage()
+    if result.report is None:
+        if coverage is None:
+            _print_unread_state(reader, result, as_json=args.json)
+        else:
+            unread_state(coverage, result)
+        return 0
+    printed_lines = len(output.splitlines())
+    if left_out:
+        output = with_left_out(output, result.report, left_out)
+    if models_not_used:
+        output = with_models_not_used(output, result.report, models_not_used, len(left_out))
+    if row_keys_not_used:
+        # After every line the notices above took, counted rather than assumed one a notice: a
+        # session id is the stream's text, and may hold a line break.
+        notice_lines = len(output.splitlines()) - printed_lines
+        output = with_row_keys_not_used(output, result.report, row_keys_not_used, notice_lines)
+    if subagent_keys_not_used or agent_types_not_used or metric_keys_not_used:
+        notice_lines = len(output.splitlines()) - printed_lines
+        output = with_group_keys_not_used(
+            output,
+            result.report,
+            subagent_keys_not_used,
+            agent_types_not_used,
+            agent_type_sessions_not_used,
+            metric_keys_not_used,
+            notice_lines,
+        )
+    if coverage is not None:
+        output = with_coverage(output, coverage)
+    print(output, end="")
     return 0

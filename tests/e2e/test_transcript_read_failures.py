@@ -32,7 +32,7 @@ from pathlib import Path
 
 import pytest
 from conftest import sealed_paths
-from e2e.support import api_request_body
+from e2e.support import api_request_body, without_runs_statement, without_steps_statement
 
 from ka_telemetry.transcript_notes import SPAN_LINE as STATEMENT
 
@@ -65,6 +65,8 @@ DIRECTORY_LINE = (
     "Run this command again once it can be looked in."
 )
 NO_COST = "This report carries no cost, because ka-telemetry never computes a cost from tokens."
+COMPLETE_READ = "Everything the figures above come from was read, with no line unreadable."
+PARTIAL_READ = "The figures above leave out what this report could not read."
 NO_RUNS = "No runs read."
 NO_WORKFLOWS = "No workflow runs read."
 UNCOUNTED_LINE = (
@@ -118,15 +120,19 @@ def _ka(tmp_path: Path, home: Path, *argv: str) -> subprocess.CompletedProcess[s
 
 def _runs(tmp_path, root, *extra, home=None):
     """`runs` as the baselines hold it: the statement this change adds is not in what is returned.
-    `test_every_exit_zero_report_carries_the_statement_once` is where it is asserted."""
+    `test_every_exit_zero_report_carries_the_statement_once` is where it is asserted; the
+    statement's own lines are kept on `.coverage_statement`."""
     done = _ka(
         tmp_path,
         home or _home(tmp_path),
         "runs", "--agents-json", str(AGENTS_JSON), "--projects-root", str(root), *extra,
     )
-    return subprocess.CompletedProcess(
-        done.args, done.returncode, _without_statement(done.stdout), done.stderr
+    stdout = without_runs_statement(_without_statement(done.stdout))
+    held = subprocess.CompletedProcess(done.args, done.returncode, stdout, done.stderr)
+    held.coverage_statement = (
+        [] if done.stdout.startswith("{") else done.stdout.removeprefix(stdout).splitlines()
     )
+    return held
 
 
 SPAN_LINE = re.compile(r"^    span=[^\n]*\n", re.MULTILINE)
@@ -151,8 +157,23 @@ def _without_spans(text: str) -> str:
 
 
 def _steps(tmp_path, root, *extra, home=None):
-    """`steps` as the baselines hold it: the span lines and members this change adds are not in
-    what is returned (`runs` has none and is never projected)."""
+    """`steps` as the baselines hold it: the span lines and members this change adds, and the
+    coverage statement, are not in what is returned. The statement's own lines are kept on
+    `.coverage_statement`."""
+    done = _ka(tmp_path, home or _home(tmp_path), "steps", "--projects-root", str(root), *extra)
+    before = without_steps_statement(done.stdout)
+    held = subprocess.CompletedProcess(
+        done.args, done.returncode, _without_spans(before), done.stderr
+    )
+    held.coverage_statement = (
+        [] if done.stdout.startswith("{") else done.stdout.removeprefix(before).splitlines()
+    )
+    return held
+
+
+def _steps_with_statement(tmp_path, root, *extra, home=None):
+    """`steps` with only the span lines and members taken out, so its coverage statement stays:
+    the form the stored reference output holds."""
     done = _ka(tmp_path, home or _home(tmp_path), "steps", "--projects-root", str(root), *extra)
     return subprocess.CompletedProcess(
         done.args, done.returncode, _without_spans(done.stdout), done.stderr
@@ -219,6 +240,7 @@ def _document_at_base(done) -> dict:
 
 def _is_at_base(done, key, name):
     """`done` is what `1130e57` printed for `key` on the fixture `name`, apart from the reasons."""
+    _states_its_coverage(done, key)
     expected = BASELINE[name][key]
     assert (done.returncode, done.stderr) == (expected["returncode"], expected["stderr"])
     if key.endswith("json"):
@@ -227,7 +249,21 @@ def _is_at_base(done, key, name):
         assert _without_reasons(done.stdout) == expected["stdout"], (key, name)
 
 
+def _states_its_coverage(done, key):
+    """A `runs` text report that exits 0 ends with the coverage statement: the figures line and
+    one of the two lines saying whether everything was read (CP-988)."""
+    if key.startswith("runs") and not key.endswith("json") and done.returncode == 0:
+        statement = done.coverage_statement
+        assert any(line.startswith("Transcripts read: ") for line in statement), key
+        assert {COMPLETE_READ, PARTIAL_READ} & set(statement), key
+    if key.startswith("steps") and not key.endswith("json") and done.returncode == 0:
+        statement = done.coverage_statement
+        assert any(line.startswith("Files read (journals, ") for line in statement), key
+        assert {COMPLETE_READ, PARTIAL_READ} & set(statement), key
+
+
 def _exactly_baseline(done, key, name):
+    _states_its_coverage(done, key)
     expected = BASELINE[name][key]
     assert (done.returncode, done.stdout, done.stderr) == (
         expected["returncode"],
@@ -272,7 +308,7 @@ def test_clean_root_both_commands_text_and_json_are_byte_identical_to_baseline(t
         _exactly_baseline(done, key, "clean")
 
     stored_steps = _without_spans((PARITY / "expected" / "steps.json").read_text(encoding="utf-8"))
-    assert _steps(tmp_path, root, "--json").stdout == stored_steps
+    assert _steps_with_statement(tmp_path, root, "--json").stdout == stored_steps
     document = _document(_runs(tmp_path, root, "--json"))
     assert (document["coverage"]["read"], document["coverage"]["unreadable"]) == (3, 0)
     assert "unreadable_reasons" not in document["coverage"]
@@ -757,7 +793,7 @@ def test_steps_readable_input_is_byte_identical_to_base(tmp_path):
             assert "unreadable_directories" not in done.stdout
             assert "could not be listed" not in done.stdout
         if orphans == 0:
-            assert _steps(tmp_path, root, "--json").stdout == stored
+            assert _steps_with_statement(tmp_path, root, "--json").stdout == stored
     assert _steps_coverage_line(_steps(tmp_path, root)).endswith(
         "/ 1 agent files with no journal entry at all"
     )
@@ -1076,6 +1112,17 @@ def test_other_commands_and_every_help_text_are_unchanged(tmp_path):
             expected["stdout"],
             expected["stderr"],
         ), name
+
+
+def test_context_json_help_no_longer_describes_the_text_form_as_one_line(tmp_path):
+    home = _home(tmp_path)
+
+    done = _ka(tmp_path, home, "context", "--help")
+
+    assert "a line of text" not in done.stdout
+    json_lines = [line for line in done.stdout.splitlines() if line.strip().startswith("--json")]
+    assert len(json_lines) == 1
+    assert json_lines[0].split(None, 1)[1] == "print the result as JSON instead of text"
 
 
 # ── E9 — every fixture is one clean report ─────────────────────────────────

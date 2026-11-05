@@ -17,7 +17,7 @@ import re
 from pathlib import Path
 
 import pytest
-from e2e.support import api_request_body
+from e2e.support import api_request_body, without_runs_statement
 from test_transcript_notes import FakeStreamFiles
 
 from ka_telemetry import run_usage, stream_usage, transcript_notes
@@ -109,7 +109,7 @@ class TestPortsAndTheCompositionRoot:
         # The default root is resolved "not in a unit body and not as an argparse default" —
         # and an argparse default is filled from a module constant evaluated at import, which
         # is the shape this replaced. By effect: importing the module expands no home.
-        default_root = Path.home() / ".claude" / "projects"
+        default_root = Path.home() / ".claude" / "projects"  # test-isolation: allowed — HOME is a temporary folder here (autouse `_empty_home`)
         holders = [
             name
             for name, value in vars(run_usage).items()
@@ -119,7 +119,7 @@ class TestPortsAndTheCompositionRoot:
 
     def test_build_reader_resolves_the_default_projects_root(self):
         reader = run_usage.build_reader()
-        assert reader.projects_root == Path.home() / ".claude" / "projects"
+        assert reader.projects_root == Path.home() / ".claude" / "projects"  # test-isolation: allowed — HOME is a temporary folder here (autouse `_empty_home`)
         assert isinstance(reader.files, run_usage.Files)
         assert isinstance(reader.processes, run_usage.Processes)
 
@@ -697,9 +697,16 @@ def test_rendered_coverage_object_has_all_seven_fields():
         "unreadable": 1,
         "total": 2,
         "unreadable_ids": ["sid-2"],
+        "unreadable_reasons": [],
         "dropped_no_session": 0,
         "listed": 1,
         "named": 1,
+        "unreadable_directories": [],
+        "unreadable_lines": 0,
+        "files_read": 0,
+        "records_read": 0,
+        "files_not_read": [],
+        "listing_file": None,
     }
 
 
@@ -928,7 +935,7 @@ def test_projects_root_defaults_to_the_claude_projects_dir():
     # The behaviour is the flag's default reaching the reader, not a module constant holding
     # the right string — a constant nothing passes would satisfy the second and not the first.
     reader = run_usage.build_reader()
-    assert reader.projects_root == Path(os.path.expanduser("~/.claude/projects"))
+    assert reader.projects_root == Path(os.path.expanduser("~/.claude/projects"))  # test-isolation: allowed — HOME is a temporary folder here (autouse `_empty_home`)
 
 
 def test_json_flag_emits_only_the_ledger(tmp_path, capsys):
@@ -1033,6 +1040,13 @@ def _transcript(root, session_id, *lines, slug="proj"):
 
 
 def _main(argv, capsys):
+    """`main`'s status, what it printed before the coverage statement, and stderr. The statement
+    has its own tests, in the last sections of this file; `_main_raw` has all of it."""
+    status, out, err = _main_raw(argv, capsys)
+    return status, without_runs_statement(out), err
+
+
+def _main_raw(argv, capsys):
     status = run_usage.main(argv)
     captured = capsys.readouterr()
     return status, captured.out, captured.err
@@ -2293,8 +2307,11 @@ def test_reader_without_notes_reader_prints_no_pointer_and_reads_no_stream(tmp_p
 
     assert reader.notes_reader is None
     assert run_usage.report_matches(led, reader) == ()
-    assert run_usage.render(led).endswith(f"{NO_COST}\n")
+    assert without_runs_statement(run_usage.render(led)).endswith(f"{NO_COST}\n")
     assert "ka-telemetry agents" not in run_usage.render(led)
+    assert "logs.jsonl" not in run_usage.render(led, pointer_read=run_usage.report_pointer_reading(
+        led, reader
+    ))
 
 
 def test_report_matches_asks_for_the_rows_the_report_prints_in_row_order(tmp_path):
@@ -2318,7 +2335,7 @@ def test_build_reader_wires_the_stream_reader_for_the_default_directory():
     reader = run_usage.build_reader()
 
     assert isinstance(reader.notes_reader, stream_usage.Reader)
-    assert reader.notes_reader.directory == Path(os.environ["HOME"]) / ".ka-telemetry"
+    assert reader.notes_reader.directory == Path(os.environ["HOME"]) / ".ka-telemetry"  # test-isolation: allowed — HOME is a temporary folder here (autouse `_empty_home`)
 
 
 def _seal_logs(home, seal):
@@ -2415,14 +2432,14 @@ def test_coverage_line_keeps_every_word_and_figure_in_order_and_adds_the_count_w
     )
 
 
-def test_json_coverage_gains_unreadable_lines_only_when_positive():
+def test_json_coverage_always_carries_unreadable_lines_and_only_its_value_moves():
     def coverage_json(**overrides):
         led = run_usage.Ledger(rows=(), coverage=_coverage(**overrides))
         return json.loads(run_usage.render_json(led))["coverage"]
 
     baseline = coverage_json()
 
-    assert "unreadable_lines" not in baseline
+    assert baseline["unreadable_lines"] == 0
     assert coverage_json(unreadable_lines=0) == baseline
     assert coverage_json(unreadable_lines=1) == {**baseline, "unreadable_lines": 1}
     assert coverage_json(unreadable_lines=7) == {**baseline, "unreadable_lines": 7}
@@ -2442,10 +2459,13 @@ def test_json_row_fields_carry_no_count():
 def test_render_appends_the_note_block_it_is_given_after_the_whole_report():
     led = run_usage.Ledger(rows=(_ledger_row("sid-1"),), coverage=_coverage(read=1, total=1))
 
-    lines = run_usage.render(led, matched_sessions=("sid-1", "sid-9")).splitlines()
+    shown = run_usage.render(led, matched_sessions=("sid-1", "sid-9"))
 
-    assert lines[-3:] == [NO_COST, _pointer("sid-1"), _pointer("sid-9")]
-    assert run_usage.render(led).splitlines()[-1] == NO_COST
+    assert without_runs_statement(shown).splitlines()[-3:] == [
+        NO_COST, _pointer("sid-1"), _pointer("sid-9"),
+    ]
+    assert without_runs_statement(run_usage.render(led)).splitlines()[-1] == NO_COST
+    assert _statement_after_notes(shown) == _statement_after_notes(run_usage.render(led))
 
 
 def test_an_unreadable_line_in_a_transcript_reaches_the_command_output(tmp_path, capsys):
@@ -2776,6 +2796,7 @@ def _without_reasons(text):
 def _json_without_reasons(ledger):
     document = json.loads(run_usage.render_json(ledger))
     document["coverage"].pop("unreadable_reasons", None)
+    document["coverage"].pop("files_not_read", None)
     return document
 
 
@@ -2805,10 +2826,15 @@ def test_real_directory_in_place_of_transcript_equals_the_removed_transcript(tmp
             on_removed, unreadable_reasons=()
         )
         # The two renderings differ only in the reason each prints beside an unreadable id.
-        assert _without_reasons(run_usage.render(on_directory)) == _without_reasons(
-            run_usage.render(on_removed)
-        )
+        assert _without_reasons(
+            without_runs_statement(run_usage.render(on_directory))
+        ) == _without_reasons(without_runs_statement(run_usage.render(on_removed)))
         assert _json_without_reasons(on_directory) == _json_without_reasons(on_removed)
+        # ...and the statement names the directory the first could not open, and no file for
+        # the second, whose transcripts were never found.
+        reasons = {e.reason for e in on_directory.file_coverage.files_not_read}
+        assert reasons == {"Is a directory"}
+        assert on_removed.file_coverage.files_not_read == ()
         assert "sid-b" in on_directory.coverage.unreadable_ids
 
 
@@ -3044,7 +3070,9 @@ def test_failed_whole_read_contributes_no_records_figures_or_pointer():
 
     assert led.rows == ()
     assert led.coverage.unreadable_lines == 0
-    assert run_usage.render(led, matched_sessions=()).count("sid-1") == 1  # the coverage id only
+    shown = run_usage.render(led, matched_sessions=())
+    assert without_runs_statement(shown).count("sid-1") == 1  # the coverage id only
+    assert [e.file for e in led.file_coverage.files_not_read] == [str(path)]
 
 
 def test_ledger_reads_each_transcript_once_through_the_read_lines_path_seam(tmp_path, monkeypatch):
@@ -3368,7 +3396,7 @@ def test_json_unreadable_reasons_aligned_and_worded_like_the_text():
 def test_json_unreadable_reasons_absent_when_no_id_is_unreadable():
     coverage = json.loads(run_usage.render_json(_diagnosed(rows=[_ledger_row()])))["coverage"]
 
-    assert "unreadable_reasons" not in coverage
+    assert coverage["unreadable_reasons"] == []
 
 
 def test_directory_lines_sit_in_one_block_outside_rows_and_before_the_note_block():
@@ -3399,8 +3427,10 @@ def test_directory_block_replaces_no_runs_read_only_when_non_empty():
 
     assert "No runs read." in empty
     assert "No runs read." not in locked
-    assert locked.splitlines()[-2] == DIRECTORY_LINE.format(directory="root")
-    assert locked.splitlines()[-3] == ""
+    before_statement = without_runs_statement(locked).splitlines()
+    assert before_statement[-2] == DIRECTORY_LINE.format(directory="root")
+    assert before_statement[-3] == ""
+    assert _statement_after_notes(locked)[-1] == PARTIAL_READ
 
 
 def test_json_unreadable_directories_has_exactly_directory_and_reason_and_is_absent_when_empty():
@@ -3409,7 +3439,7 @@ def test_json_unreadable_directories_has_exactly_directory_and_reason_and_is_abs
         run_usage.render_json(_diagnosed(directories=("root", "root/a")))
     )["coverage"]
 
-    assert "unreadable_directories" not in absent
+    assert absent["unreadable_directories"] == []
     assert present["unreadable_directories"] == [
         {"directory": "root", "reason": "could not be looked in"},
         {"directory": "root/a", "reason": "could not be looked in"},
@@ -3423,7 +3453,7 @@ def test_clean_text_and_json_are_byte_identical_to_baseline():
         coverage=dataclasses.replace(led.coverage, unreadable=0, unreadable_ids=(), total=1),
     )
 
-    assert run_usage.render(clean) == (
+    assert without_runs_statement(run_usage.render(clean)) == (
         f"{run_usage.POPULATION_NOTE}\n"
         f"{transcript_notes.SPAN_LINE}\n"
         "Coverage: 1 read / 0 unreadable / 1 total (1 listed, 1 named)\n"
@@ -3435,15 +3465,19 @@ def test_clean_text_and_json_are_byte_identical_to_baseline():
         f"{run_usage.transcript_notes.NO_COST_LINE}\n"
     )
     members = json.loads(run_usage.render_json(clean))["coverage"]
-    assert "unreadable_reasons" not in members
-    assert "unreadable_directories" not in members
+    assert members["unreadable_reasons"] == []
+    assert members["unreadable_directories"] == []
+    assert _statement_after_notes(run_usage.render(clean)) == [
+        "Transcripts read: 0. Records read: 0. Unreadable lines: 0.",
+        COMPLETE_READ,
+    ]
 
 
 def test_manual_coverage_renders_without_a_reason_and_without_a_member():
     led = _small_ledger()
 
     assert run_usage.render(led).splitlines()[2].endswith("— unreadable: sid-2")
-    assert "unreadable_reasons" not in json.loads(run_usage.render_json(led))["coverage"]
+    assert json.loads(run_usage.render_json(led))["coverage"]["unreadable_reasons"] == []
 
 
 # ── The statement of what the run report's time covers ───────────────────
@@ -3868,3 +3902,612 @@ def test_runs_a_rejected_copy_of_a_response_another_row_kept_is_still_an_unreada
     assert payload["coverage"]["unreadable_lines"] == 1
     assert "responses_in_more_than_one_transcript" not in payload["coverage"]
     assert [_spend(row) for row in payload["rows"]] == [(207, 23), (1, 1)]
+
+
+# ── File coverage: the values and the record counter ─────────────────────────
+
+
+def _records_read(path, *, files=None, scope=None, row_key=None):
+    """Run `usage_records` over `path` to exhaustion with a fresh record counter and an
+    unreadable-line counter, answering what it yielded and both counters."""
+    records_read = run_usage.RecordsRead()
+    unreadable = run_usage.UnreadableLines()
+    yielded = list(
+        run_usage.usage_records(
+            path,
+            files or run_usage.Files(),
+            unreadable_lines=unreadable,
+            records_read=records_read,
+            response_scope=scope,
+            row_key=row_key,
+        )
+    )
+    return yielded, records_read, unreadable
+
+
+def test_blank_lines_are_not_records(tmp_path):
+    path = _write(tmp_path / "t.jsonl", "", "   ", _response_line("m1"), "\t", "")
+
+    _, records_read, unreadable = _records_read(path)
+
+    assert (records_read.count, unreadable.count) == (1, 0)
+
+
+def test_an_ordinary_non_usage_object_counts_as_a_record(tmp_path):
+    path = _write(tmp_path / "t.jsonl", json.dumps({"type": "user", "message": {"content": "hi"}}))
+
+    yielded, records_read, _ = _records_read(path)
+
+    assert yielded == []
+    assert records_read.count == 1
+
+
+def test_repeated_response_ids_each_count_as_a_record(tmp_path):
+    path = _write(tmp_path / "t.jsonl", _response_line("m1"), _response_line("m1"))
+
+    yielded, records_read, _ = _records_read(path)
+
+    assert (len(yielded), records_read.count) == (1, 2)
+
+
+def test_records_are_counted_before_response_ownership_across_transcripts(tmp_path):
+    first = _write(tmp_path / "a.jsonl", _response_line("shared"))
+    second = _write(tmp_path / "b.jsonl", _response_line("shared"))
+    scope = run_usage.ResponseScope()
+    records_read = run_usage.RecordsRead()
+
+    kept = []
+    for position, path in enumerate((first, second)):
+        kept += list(
+            run_usage.usage_records(
+                path,
+                run_usage.Files(),
+                records_read=records_read,
+                response_scope=scope,
+                row_key=position,
+            )
+        )
+
+    assert (len(kept), records_read.count) == (1, 2)
+
+
+def test_a_response_without_an_id_counts_as_a_record(tmp_path):
+    path = _write(tmp_path / "t.jsonl", _response_line(None), _response_line(None))
+
+    yielded, records_read, _ = _records_read(path)
+
+    assert (len(yielded), records_read.count) == (2, 2)
+
+
+def test_rejected_lines_add_only_to_the_unreadable_counter(tmp_path):
+    wrong_usage = json.dumps({"type": "assistant", "message": {"usage": []}})
+    lines = [BAD, '"x"', wrong_usage, _response_line("m1"), json.dumps({"type": "user"}), "", " "]
+    path = _write(tmp_path / "t.jsonl", *lines)
+
+    _, records_read, unreadable = _records_read(path)
+
+    non_blank = [line for line in lines if line.strip()]
+    assert (records_read.count, unreadable.count) == (2, 3)
+    assert records_read.count + unreadable.count == len(non_blank)
+
+
+def test_the_counter_is_complete_only_after_the_iterator_is_exhausted(tmp_path):
+    path = _write(tmp_path / "t.jsonl", _response_line("m1"), _response_line("m2"), BAD)
+    records_read = run_usage.RecordsRead()
+    iterator = run_usage.usage_records(path, run_usage.Files(), records_read=records_read)
+
+    assert records_read.count == 0
+    next(iterator)
+    assert records_read.count == 1
+    assert len(list(iterator)) == 1
+    assert records_read.count == 2
+
+
+@pytest.mark.parametrize("lines", [[], [BAD, '"x"'], ["", "  "]])
+def test_a_readable_empty_or_all_rejected_transcript_reads_zero_records(tmp_path, lines):
+    path = _write(tmp_path / "t.jsonl", *lines)
+
+    yielded, records_read, unreadable = _records_read(path)
+
+    assert yielded == []
+    assert records_read.count == 0
+    assert unreadable.unreadable_files == 0
+
+
+def test_default_calls_to_usage_records_behave_as_before(tmp_path):
+    path = _write(tmp_path / "t.jsonl", _response_line("m1"), _response_line("m1"), BAD)
+    unreadable = run_usage.UnreadableLines()
+
+    counter = run_usage.RecordsRead()
+    with_counter = list(
+        run_usage.usage_records(
+            path, run_usage.Files(), unreadable_lines=unreadable, records_read=counter
+        )
+    )
+    without = list(run_usage.usage_records(path, run_usage.Files()))
+
+    assert with_counter == without
+    assert unreadable.count == 1
+    parameter = inspect.signature(run_usage.usage_records).parameters["records_read"]
+    assert (parameter.kind, parameter.default) == (inspect.Parameter.KEYWORD_ONLY, None)
+
+
+def test_file_coverage_empty_value_is_zero_zero_empty():
+    empty = run_usage.FileCoverage()
+
+    assert (empty.files_read, empty.records_read, empty.files_not_read) == (0, 0, ())
+    assert empty == run_usage.FileCoverage(files_read=0, records_read=0, files_not_read=())
+    unnamed = run_usage.FileNotRead(file="/p/a.jsonl", reason="Is a directory")
+    assert (unnamed.file, unnamed.reason) == ("/p/a.jsonl", "Is a directory")
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        empty.files_read = 1
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        unnamed.reason = "other"
+    assert run_usage.RecordsRead().count == 0
+
+
+# ── File coverage: provenance of a transcript that was not read, and the ledger's file coverage ─
+
+# The two reasons ka-telemetry writes itself, verbatim from the change's published wording.
+NOTHING_THERE_REASON = "nothing was there when ka-telemetry went to read it"
+
+
+def _read_one_projects_root(root, *session_ids, named=()):
+    listing = _agents_json(*(_row(sessionId=sid) for sid in session_ids))
+    return run_usage.read_runs(listing, named, run_usage.build_reader(root))
+
+
+class _VanishingFiles(run_usage.Files):
+    """The real port, except that every transcript is gone by the time it is read."""
+
+    def read_outcome(self, path):
+        path.unlink()
+        return super().read_outcome(path)
+
+
+def test_a_transcript_never_found_names_no_file(tmp_path):
+    _transcript(tmp_path, "sid-a", _response_line("m1"))
+
+    reading = _read_one_projects_root(tmp_path, "sid-a", "sid-never")
+
+    assert reading.coverage.unreadable_ids == ("sid-never",)
+    assert reading.file_coverage.files_not_read == ()
+    assert reading.file_coverage.files_read == 1
+
+
+def test_a_found_then_gone_transcript_names_its_attempted_path_with_the_absent_reason(tmp_path):
+    _transcript(tmp_path, "sid-a", _response_line("m1"))
+    listing = _agents_json(_row(sessionId="sid-a"))
+    reader = dataclasses.replace(run_usage.build_reader(tmp_path), files=_VanishingFiles())
+
+    reading = run_usage.read_runs(listing, [], reader)
+
+    attempted = tmp_path / "proj" / "sid-a.jsonl"
+    assert reading.file_coverage == run_usage.FileCoverage(
+        files_read=0,
+        records_read=0,
+        files_not_read=(run_usage.FileNotRead(str(attempted), NOTHING_THERE_REASON),),
+    )
+    assert reading.coverage.unreadable_ids == ("sid-a",)
+
+
+def test_an_unreadable_transcript_keeps_the_os_reason_for_a_directory(tmp_path):
+    (tmp_path / "proj" / "sid-a.jsonl").mkdir(parents=True)
+
+    reading = _read_one_projects_root(tmp_path, "sid-a")
+
+    assert reading.file_coverage.files_not_read == (
+        run_usage.FileNotRead(str(tmp_path / "proj" / "sid-a.jsonl"), "Is a directory"),
+    )
+    assert reading.file_coverage.files_read == 0
+
+
+def test_an_unreadable_transcript_keeps_the_os_reason_for_a_locked_file(tmp_path, with_mode):
+    _transcript(tmp_path, "sid-a", _response_line("m1"))
+    with_mode(tmp_path / "proj" / "sid-a.jsonl", 0o000)
+
+    reading = _read_one_projects_root(tmp_path, "sid-a")
+
+    assert reading.file_coverage.files_not_read == (
+        run_usage.FileNotRead(str(tmp_path / "proj" / "sid-a.jsonl"), "Permission denied"),
+    )
+
+
+@pytest.mark.parametrize("lines", [[], [BAD, '"x"']])
+def test_a_zero_usage_transcript_still_counts_as_a_file_read(tmp_path, lines):
+    _transcript(tmp_path, "sid-a", *lines)
+
+    reading = _read_one_projects_root(tmp_path, "sid-a")
+
+    assert reading.file_coverage == run_usage.FileCoverage(files_read=1, records_read=0)
+    assert reading.coverage.unreadable_lines == len(lines)
+
+
+def test_listed_named_overlap_and_duplicate_candidates_keep_order_and_chosen_transcript(tmp_path):
+    _transcript(tmp_path, "sid-a", _response_line("m1"), slug="proj-a")
+    _transcript(tmp_path, "sid-a", _response_line("m1"), _response_line("m2"), slug="proj-b")
+    _transcript(tmp_path, "sid-b", _response_line("m3"))
+    clean = _read_one_projects_root(tmp_path, "sid-a", "sid-b", named=["sid-a", "sid-c"])
+
+    (tmp_path / "proj-a" / "sid-a.jsonl").unlink()
+    (tmp_path / "proj-a" / "sid-a.jsonl").mkdir()
+    failed = _read_one_projects_root(tmp_path, "sid-a", "sid-b", named=["sid-a", "sid-c"])
+
+    assert [row.session_id for row in failed.rows] == ["sid-b"]
+    assert (failed.coverage.listed, failed.coverage.named, failed.coverage.total) == (
+        clean.coverage.listed,
+        clean.coverage.named,
+        clean.coverage.total,
+    )
+    assert failed.coverage.unreadable_ids == ("sid-a", "sid-c")
+    assert failed.file_coverage.files_not_read == (
+        run_usage.FileNotRead(str(tmp_path / "proj-a" / "sid-a.jsonl"), "Is a directory"),
+    )
+    assert failed.file_coverage.files_read == 1
+
+
+def test_files_not_read_keep_attempt_order(tmp_path):
+    for sid in ("sid-z", "sid-a", "sid-m"):
+        (tmp_path / "proj" / f"{sid}.jsonl").mkdir(parents=True)
+
+    reading = _read_one_projects_root(tmp_path, "sid-z", "sid-a", "sid-m")
+
+    assert [entry.file for entry in reading.file_coverage.files_not_read] == [
+        str(tmp_path / "proj" / f"{sid}.jsonl") for sid in ("sid-z", "sid-a", "sid-m")
+    ]
+
+
+def test_each_report_starts_with_fresh_file_and_record_counters(tmp_path):
+    _transcript(tmp_path, "sid-a", _response_line("m1"), _response_line("m2"))
+    (tmp_path / "proj" / "sid-b.jsonl").mkdir()
+
+    first = _read_one_projects_root(tmp_path, "sid-a", "sid-b")
+    second = _read_one_projects_root(tmp_path, "sid-a", "sid-b")
+
+    assert first.file_coverage == second.file_coverage
+    assert (first.file_coverage.files_read, first.file_coverage.records_read) == (1, 2)
+    assert len(second.file_coverage.files_not_read) == 1
+
+
+def test_observe_transcript_reads_yields_this_invocations_events_and_restores_the_outer_observer(
+    tmp_path,
+):
+    (tmp_path / "a.jsonl").write_text("one\n")
+    (tmp_path / "b.jsonl").write_text("two\n")
+    files = run_usage.Files()
+
+    with run_usage.observe_transcript_reads() as outer:
+        files.read_lines(tmp_path / "a.jsonl")
+        with run_usage.observe_transcript_reads() as inner:
+            files.read_lines(tmp_path / "b.jsonl")
+            files.read_lines(tmp_path / "gone.jsonl")
+        files.read_lines(tmp_path / "b.jsonl")
+
+    assert [event.lines for event in inner] == [("two",), None]
+    assert [event.lines for event in outer] == [("one",), ("two",)]
+
+
+def test_read_lines_still_returns_lines_or_none_and_publishes_once(tmp_path):
+    (tmp_path / "t.jsonl").write_text("a\nb\n")
+    files = run_usage.Files()
+
+    with run_usage.observe_transcript_reads() as observed:
+        assert files.read_lines(tmp_path / "t.jsonl") == ["a", "b"]
+        assert files.read_lines(tmp_path / "gone.jsonl") is None
+
+    assert len(observed) == 2
+    assert observed[0].reason is None
+    assert (observed[1].missing, observed[1].reason) == (True, None)
+
+
+def test_a_failed_read_publishes_the_os_reason_and_a_completed_one_none(tmp_path):
+    (tmp_path / "dir.jsonl").mkdir()
+    files = run_usage.Files()
+
+    outcome = files.read_outcome(tmp_path / "dir.jsonl")
+
+    assert (outcome.lines, outcome.missing, outcome.reason) == (None, False, "Is a directory")
+
+
+def test_a_hand_built_ledger_reports_only_the_data_it_was_given():
+    coverage = run_usage.Coverage(read=0, unreadable=0, total=0, unreadable_ids=())
+    given = run_usage.FileCoverage(files_read=2, records_read=5)
+
+    assert run_usage.Ledger(rows=(), coverage=coverage).file_coverage == run_usage.FileCoverage()
+    assert run_usage.Ledger(rows=(), coverage=coverage, file_coverage=given).file_coverage == given
+    assert run_usage.render(run_usage.Ledger(rows=(), coverage=coverage, file_coverage=given))
+
+
+def test_file_coverage_and_reason_do_not_change_legacy_equality():
+    coverage = run_usage.Coverage(read=0, unreadable=0, total=0, unreadable_ids=())
+    given = run_usage.FileCoverage(files_read=2, records_read=5)
+
+    assert run_usage.Ledger((), coverage) == run_usage.Ledger((), coverage, file_coverage=given)
+    assert run_usage.TranscriptRead(None, False) == run_usage.TranscriptRead(
+        None, False, reason="Is a directory"
+    )
+    assert run_usage.TranscriptRead(lines=("a",), missing=False).reason is None
+
+
+def test_ledger_and_read_runs_keep_their_positional_interfaces():
+    assert list(inspect.signature(run_usage.ledger).parameters) == [
+        "runs", "projects_root", "files", "dropped_no_session", "listed", "named",
+    ]
+    assert list(inspect.signature(run_usage.read_runs).parameters) == [
+        "agents_json_text", "session_ids", "reader",
+    ]
+    assert [f.name for f in dataclasses.fields(run_usage.Ledger)][:4] == [
+        "rows", "coverage", "unreadable_reasons", "unreadable_directories",
+    ]
+    assert [f.name for f in dataclasses.fields(run_usage.TranscriptRead)][:2] == [
+        "lines", "missing",
+    ]
+    assert run_usage.ledger([], Path("/projects"), run_usage.Files()).file_coverage == (
+        run_usage.FileCoverage()
+    )
+
+
+# ── The pointer lookup, observed ─────────────────────────────────────────────
+
+
+def _pointer_reader(tmp_path, stream_files):
+    return dataclasses.replace(
+        run_usage.build_reader(tmp_path),
+        notes_reader=stream_usage.Reader(files=stream_files, directory=Path("/stream")),
+    )
+
+
+def test_report_pointer_reading_asks_for_the_displayed_session_ids(tmp_path):
+    _transcript(tmp_path, "sid-a", _response_line("m1"))
+    _transcript(tmp_path, "sid-b", _response_line("m1"))
+    rows = [_row(sessionId="sid-b"), _row(sessionId="sid-a"), _row(sessionId="sid-gone")]
+    stream_files = FakeStreamFiles(
+        [json.dumps({"body": api_request_body(s, 1.0)}) for s in ("sid-a", "sid-b", "sid-gone")]
+    )
+    reader = _pointer_reader(tmp_path, stream_files)
+    led = run_usage.read_runs(_agents_json(*rows), [], reader)
+
+    reading = run_usage.report_pointer_reading(led, reader)
+
+    assert reading.matched_sessions == ("sid-b", "sid-a")
+    assert reading.stream_read == transcript_notes.StreamRead(state=stream_usage.ReadState.READ)
+    assert len(stream_files.read_paths) == 1
+
+
+def test_a_reader_with_no_notes_port_gives_empty_matches_and_no_stream_observation(tmp_path):
+    _transcript(tmp_path, "sid-a", _response_line("m1"))
+    reader = run_usage.Reader(
+        files=run_usage.Files(), processes=RaisingProcesses(), projects_root=tmp_path
+    )
+    led = run_usage.read_runs(_agents_json(_row(sessionId="sid-a")), [], reader)
+
+    reading = run_usage.report_pointer_reading(led, reader)
+
+    assert reading == transcript_notes.PointerReading(matched_sessions=(), stream_read=None)
+
+
+def test_report_matches_returns_the_same_tuple_as_before(tmp_path):
+    _transcript(tmp_path, "sid-a", _response_line("m1"))
+    stream_files = FakeStreamFiles([json.dumps({"body": api_request_body("sid-a", 1.0)})])
+    reader = _pointer_reader(tmp_path, stream_files)
+    led = run_usage.read_runs(_agents_json(_row(sessionId="sid-a")), [], reader)
+
+    matches = run_usage.report_matches(led, reader)
+
+    assert matches == ("sid-a",)
+    assert isinstance(matches, tuple)
+    assert matches == run_usage.report_pointer_reading(led, reader).matched_sessions
+
+
+def test_a_ledger_with_no_run_asks_nothing(tmp_path):
+    stream_files = FakeStreamFiles([json.dumps({"body": api_request_body("sid-a", 1.0)})])
+    reader = _pointer_reader(tmp_path, stream_files)
+    led = run_usage.read_runs(_agents_json(), [], reader)
+
+    reading = run_usage.report_pointer_reading(led, reader)
+
+    assert reading == transcript_notes.PointerReading(matched_sessions=(), stream_read=None)
+    assert stream_files.read_paths == []
+    assert stream_files.scratch_allocations == 0
+
+
+# ── `runs` states its coverage: the rendering ────────────────────────────────
+
+COMPLETE_READ = "Everything the figures above come from was read, with no line unreadable."
+PARTIAL_READ = "The figures above leave out what this report could not read."
+STREAM_PURPOSE = (
+    "To point at the per-agent report for each session that sent telemetry, ka-telemetry"
+)
+
+
+def _statement_after_notes(text):
+    lines = text.splitlines()
+    last = max(
+        index
+        for index, line in enumerate(lines)
+        if line == NO_COST or "ka-telemetry agents" in line
+    )
+    return lines[last + 1 :]
+
+
+def _runs_ledger(**file_coverage):
+    coverage = run_usage.Coverage(read=1, unreadable=0, total=1, unreadable_ids=(), listed=1)
+    row = run_usage.LedgerRow("sid-a", "a", "/x", "done", 1, 0.0, {})
+    return run_usage.Ledger(
+        rows=(row,), coverage=coverage, file_coverage=run_usage.FileCoverage(**file_coverage)
+    )
+
+
+def test_a_hand_built_ledger_renders_from_the_data_it_was_given_with_no_io():
+    led = _runs_ledger(files_read=2, records_read=9)
+
+    statement = _statement_after_notes(run_usage.render(led))
+
+    assert statement == [
+        "Transcripts read: 2. Records read: 9. Unreadable lines: 0.",
+        COMPLETE_READ,
+    ]
+
+
+def test_the_listing_is_named_as_given_and_adds_nothing_to_the_figures():
+    led = _runs_ledger(files_read=1, records_read=3)
+
+    plain = _statement_after_notes(run_usage.render(led))
+    named = _statement_after_notes(run_usage.render(led, listing_file="./saved.json"))
+
+    assert named[0] == "The list of background runs was read from ./saved.json."
+    assert named[1:] == plain
+
+
+@pytest.mark.parametrize(
+    ("state", "reason", "line"),
+    [
+        (stream_usage.ReadState.READ, None, f"{STREAM_PURPOSE} read ~/.ka-telemetry/logs.jsonl."),
+        (
+            stream_usage.ReadState.NOTHING_RECEIVED,
+            None,
+            f"{STREAM_PURPOSE} looked for ~/.ka-telemetry/logs.jsonl, and nothing was there.",
+        ),
+        (
+            stream_usage.ReadState.UNOPENABLE,
+            "Permission denied",
+            f"{STREAM_PURPOSE} tried to read ~/.ka-telemetry/logs.jsonl and could not: "
+            "Permission denied. Run this command again once it can be read.",
+        ),
+        (
+            stream_usage.ReadState.UNINSPECTABLE,
+            "Input/output error",
+            f"{STREAM_PURPOSE} tried to read ~/.ka-telemetry/logs.jsonl and could not: "
+            "Input/output error. Run this command again once it can be read.",
+        ),
+    ],
+)
+def test_the_stream_line_follows_the_observed_state_and_never_the_verdict(state, reason, line):
+    led = _runs_ledger(files_read=1, records_read=3)
+    pointer = transcript_notes.PointerReading(
+        stream_read=transcript_notes.StreamRead(state=state, reason=reason)
+    )
+
+    statement = _statement_after_notes(run_usage.render(led, pointer_read=pointer))
+
+    assert statement[-1] == line
+    assert statement[:-1] == _statement_after_notes(run_usage.render(led))
+
+
+def test_no_pointer_reading_or_no_attempt_names_no_stream():
+    led = _runs_ledger(files_read=1, records_read=3)
+    no_attempt = transcript_notes.PointerReading()
+
+    assert "logs.jsonl" not in run_usage.render(led)
+    assert "logs.jsonl" not in run_usage.render(led, pointer_read=no_attempt)
+
+
+def test_each_file_not_read_is_one_line_in_the_order_given_and_blocks_the_complete_claim():
+    failed = run_usage.FileNotRead("/p/a.jsonl", "Is a directory")
+    gone = run_usage.FileNotRead("/p/b.jsonl", NOTHING_THERE_REASON)
+    led = _runs_ledger(files_read=1, records_read=3, files_not_read=(failed, gone))
+
+    statement = _statement_after_notes(run_usage.render(led))
+
+    assert statement == [
+        "Transcripts read: 1. Records read: 3. Unreadable lines: 0.",
+        "Not read: /p/a.jsonl — ka-telemetry could not read it: Is a directory. "
+        "Run this command again once it can be read.",
+        "Not read: /p/b.jsonl — nothing was there when ka-telemetry went to read it.",
+        PARTIAL_READ,
+    ]
+
+
+def test_a_directory_not_looked_in_or_an_unreadable_line_blocks_the_complete_claim():
+    led = _runs_ledger(files_read=1, records_read=3)
+    directory = run_usage.DirectoryFailure(directory="/p", reason="Permission denied")
+    with_directory = dataclasses.replace(led, unreadable_directories=(directory,))
+    with_lines = dataclasses.replace(
+        led, coverage=dataclasses.replace(led.coverage, unreadable_lines=2)
+    )
+
+    assert _statement_after_notes(run_usage.render(with_directory))[-1] == PARTIAL_READ
+    assert _statement_after_notes(run_usage.render(with_lines))[-2:] == [
+        "Transcripts read: 1. Records read: 3. Unreadable lines: 2.",
+        PARTIAL_READ,
+    ]
+
+
+def test_runs_json_members_keep_their_relative_order_with_the_new_members_last():
+    led = _runs_ledger(files_read=1, records_read=3)
+    shared = dataclasses.replace(
+        led,
+        coverage=run_usage.CoverageWithSharedResponses(
+            **dataclasses.asdict(led.coverage), responses_in_more_than_one_transcript=2
+        ),
+    )
+    legacy = [
+        "read", "unreadable", "total", "unreadable_ids", "unreadable_reasons",
+        "dropped_no_session", "listed", "named", "unreadable_directories", "unreadable_lines",
+    ]
+    new = ["files_read", "records_read", "files_not_read", "listing_file"]
+
+    plain = json.loads(run_usage.render_json(led))["coverage"]
+    both = json.loads(run_usage.render_json(shared, listing_file="x.json"))["coverage"]
+
+    assert list(plain) == [*legacy, *new]
+    assert list(both) == [*legacy, "responses_in_more_than_one_transcript", *new]
+    assert (plain["unreadable_reasons"], plain["unreadable_directories"]) == ([], [])
+    assert (plain["unreadable_lines"], plain["listing_file"], both["listing_file"]) == (
+        0, None, "x.json",
+    )
+
+
+def test_the_json_coverage_lists_each_file_not_read_in_order():
+    failed = run_usage.FileNotRead("/p/a.jsonl", "Is a directory")
+    led = _runs_ledger(files_read=1, records_read=3, files_not_read=(failed,))
+
+    coverage = json.loads(run_usage.render_json(led))["coverage"]
+
+    assert coverage["files_not_read"] == [{"file": "/p/a.jsonl", "reason": "Is a directory"}]
+
+
+def test_runs_names_a_found_then_gone_transcript_with_the_absent_reason(tmp_path):
+    root = tmp_path / "projects"
+    _transcript(root, "sid-a", _response_line("m1"))
+    reader = dataclasses.replace(run_usage.build_reader(root), files=_VanishingFiles())
+
+    reading = run_usage.read_runs(_agents_json(_row(sessionId="sid-a")), [], reader)
+    text = run_usage.render(reading)
+    members = json.loads(run_usage.render_json(reading))["coverage"]
+
+    gone = str(root / "proj" / "sid-a.jsonl")
+    assert reading.file_coverage.files_not_read == (
+        run_usage.FileNotRead(gone, NOTHING_THERE_REASON),
+    )
+    assert f"Not read: {gone} — {NOTHING_THERE_REASON}." in text
+    assert members["files_not_read"] == [{"file": gone, "reason": NOTHING_THERE_REASON}]
+    assert (members["files_read"], PARTIAL_READ in text) == (0, True)
+
+
+def test_runs_names_a_found_then_gone_transcript_under_the_expanded_default_root(tmp_path):
+    home = Path(os.environ["HOME"])  # test-isolation: allowed — HOME is a temporary folder here
+    root = home / ".claude" / "projects"
+    _transcript(root, "sid-a", _response_line("m1"))
+    reader = dataclasses.replace(run_usage.build_reader(), files=_VanishingFiles())
+
+    reading = run_usage.read_runs(_agents_json(_row(sessionId="sid-a")), [], reader)
+
+    assert reading.file_coverage.files_not_read == (
+        run_usage.FileNotRead(str(root / "proj" / "sid-a.jsonl"), NOTHING_THERE_REASON),
+    )
+    text = run_usage.render(reading)
+    assert f"Not read: {root / 'proj' / 'sid-a.jsonl'} — {NOTHING_THERE_REASON}." in text
+
+
+def test_a_never_found_run_names_no_file_and_is_never_called_fully_read(tmp_path):
+    reading = _read_one_projects_root(tmp_path, "sid-never")
+
+    statement = _statement_after_notes(run_usage.render(reading))
+    coverage = json.loads(run_usage.render_json(reading))["coverage"]
+
+    assert statement == [
+        "Transcripts read: 0. Records read: 0. Unreadable lines: 0.",
+        PARTIAL_READ,
+    ]
+    assert (coverage["files_not_read"], coverage["unreadable_ids"]) == ([], ["sid-never"])

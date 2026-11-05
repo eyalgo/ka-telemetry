@@ -45,3 +45,7 @@ f727de4b-eb69-446a-989b-493cb10e2e4f  claude-self-answer-tracker17-SDD-20261006-
   started=None  span=641.067s
   claude-fable-5-1: input=22 output=58079 thinking=52278 cache_read=1378203 cache_write_1h=249958 cache_write_5m=0
 This report carries no cost, because ka-telemetry never computes a cost from tokens.
+The list of background runs was read from tests/parity/agents.json.
+Transcripts read: 8. Records read: 85. Unreadable lines: 0.
+The figures above leave out what this report could not read.
+To point at the per-agent report for each session that sent telemetry, ka-telemetry looked for ~/.ka-telemetry/logs.jsonl, and nothing was there.

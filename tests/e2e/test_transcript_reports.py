@@ -20,6 +20,7 @@ The words are `change_text.md`'s; these tests assert the fragments the rules fix
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -27,7 +28,10 @@ import sys
 from pathlib import Path
 
 import pytest
-from e2e.support import DATA_SET
+
+from e2e.test_stream_coverage import base_command_result
+from e2e.documentation_examples import parse_document
+from e2e.support import DATA_SET, without_runs_statement, without_steps_statement
 
 from ka_telemetry.transcript_notes import SPAN_LINE
 
@@ -107,33 +111,55 @@ def world(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
 
 
 def _command(
-    world: dict[str, Path], home: Path, *argv: str, path: Path | None = None
+    world: dict[str, Path],
+    home: Path,
+    *argv: str,
+    path: Path | None = None,
+    cwd: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """`python3 -m ka_telemetry <argv>` under `home`, with `path` (an empty directory unless
-    given) as the whole of `PATH`."""
-    return subprocess.run(
+    given) as the whole of `PATH`, run in `cwd` (`home` unless given)."""
+    return base_command_result(subprocess.run(
         [sys.executable, "-B", "-m", "ka_telemetry", *argv],
         capture_output=True,
         text=True,
         check=False,
-        cwd=home,
+        cwd=cwd or home,
         env={
             "HOME": str(home),
             "PATH": str(path if path is not None else world["path"]),
             "PYTHONPATH": str(PRODUCT_ROOT),
         },
+    ), cwd=cwd or home, home=home)
+
+
+def _runs_raw(world, projects, home, *extra, agents_json=AGENTS_JSON, cwd=None):
+    return _command(
+        world, home, "runs", "--agents-json", str(agents_json), "--projects-root", str(projects),
+        *extra, cwd=cwd,
     )
 
 
 def _runs(world, projects, home, *extra, agents_json=AGENTS_JSON):
-    return _command(
-        world, home, "runs", "--agents-json", str(agents_json), "--projects-root", str(projects),
-        *extra,
+    """`runs` as the tests below the statement's own section read it: what it printed before the
+    coverage statement. The statement is asserted in that section, on `_runs_raw`."""
+    done = _runs_raw(world, projects, home, *extra, agents_json=agents_json)
+    return subprocess.CompletedProcess(
+        done.args, done.returncode, without_runs_statement(done.stdout), done.stderr
     )
 
 
-def _steps(world, projects, home, *extra):
+def _steps_raw(world, projects, home, *extra):
     return _command(world, home, "steps", "--projects-root", str(projects), *extra)
+
+
+def _steps(world, projects, home, *extra):
+    """`steps` as the tests below the statement's own section read it: what it printed before the
+    coverage statement. The statement is asserted in that section, on `_steps_raw`."""
+    done = _steps_raw(world, projects, home, *extra)
+    return subprocess.CompletedProcess(
+        done.args, done.returncode, without_steps_statement(done.stdout), done.stderr
+    )
 
 
 def _count(pattern: str, text: str) -> int:
@@ -192,8 +218,12 @@ def test_json_forms_print_no_cost_word_under_both_homes(world, home):
         assert done.returncode == 0, (name, done.stderr)
         assert _count("cost", done.stdout) == 0, name
         assert "unreadable_lines" not in done.stdout, name
+    raw = _runs_raw(world, world["R"], world[home], "--json").stdout
+    assert _count("cost", raw) == 0
+    assert '"unreadable_lines": 0' in raw
     stored_steps = (PARITY / "expected" / "steps.json").read_text()
-    assert _steps(world, world["R"], world[home], "--json").stdout == stored_steps
+    assert _steps_raw(world, world["R"], world[home], "--json").stdout == stored_steps
+    assert '"unreadable_lines": 0' in stored_steps
 
 
 def test_pointer_names_the_displayed_session_only_under_h(world):
@@ -283,6 +313,43 @@ def test_stream_problems_change_nothing_but_the_pointers_for_both_commands(
         ) == (expected.stdout, "", 0)
 
 
+def _assert_report_without_its_pointer_when_the_stream_is_unreadable(
+    world, tmp_path, seal, command, pointed_session
+):
+    """`command` on a home whose stream is present and unreadable prints what it prints with the
+    stream readable, less the one pointer line, and says nothing on standard error."""
+    home = _home(tmp_path, "sealed", RUN_SESSION, FLOW_SESSION)
+    readable = command(world, world["R"], home)
+    assert f"{POINTER}{pointed_session}" in readable.stdout, "the baseline has no pointer to lose"
+    seal(home / ".ka-telemetry" / "logs.jsonl")
+
+    unreadable = command(world, world["R"], home)
+
+    pointer_line = next(line for line in readable.stdout.splitlines() if POINTER in line)
+    without_pointer = "".join(
+        line
+        for line in readable.stdout.splitlines(keepends=True)
+        if line.rstrip("\n") != pointer_line
+    )
+    assert unreadable.returncode == 0
+    assert unreadable.stderr == ""
+    assert POINTER not in unreadable.stdout
+    assert unreadable.stdout == without_pointer
+    assert NO_COST in unreadable.stdout
+
+
+def test_runs_with_an_unreadable_stream_prints_its_report_and_no_pointer(world, tmp_path, seal):
+    _assert_report_without_its_pointer_when_the_stream_is_unreadable(
+        world, tmp_path, seal, _runs, RUN_SESSION
+    )
+
+
+def test_steps_with_an_unreadable_stream_prints_its_report_and_no_pointer(world, tmp_path, seal):
+    _assert_report_without_its_pointer_when_the_stream_is_unreadable(
+        world, tmp_path, seal, _steps, FLOW_SESSION
+    )
+
+
 def test_unreadable_line_is_counted_in_both_coverage_lines_on_u_and_nowhere_on_r(world):
     runs_r = _coverage_lines(_runs(world, world["R"], world["E"]).stdout)
     steps_r = _coverage_lines(_steps(world, world["R"], world["E"]).stdout)
@@ -318,6 +385,10 @@ def test_json_coverage_on_u_has_one_member_more_valued_1_for_runs_and_each_steps
     assert "unreadable_lines" not in runs_r["coverage"]
     assert runs_u["coverage"] == {**runs_r["coverage"], "unreadable_lines": 1}
     assert runs_u["rows"] == runs_r["rows"]
+    raw_r = json.loads(_runs_raw(world, world["R"], world["E"], "--json").stdout)["coverage"]
+    raw_u = json.loads(_runs_raw(world, world["U"], world["E"], "--json").stdout)["coverage"]
+    assert raw_r["unreadable_lines"] == 0
+    assert raw_u == {**raw_r, "unreadable_lines": 1}
     assert len(steps_u["runs"]) == len(steps_r["runs"]) >= 1
     for on_r, on_u in zip(steps_r["runs"], steps_u["runs"], strict=True):
         assert "unreadable_lines" not in on_r["coverage"]
@@ -351,7 +422,7 @@ def test_steps_starts_no_process_and_is_unaffected_by_a_missing_claude(world, tm
     with_claude = _command(
         world, world["E"], "steps", "--projects-root", str(world["R"]), path=bin_dir
     )
-    without = _steps(world, world["R"], world["E"])
+    without = _steps_raw(world, world["R"], world["E"])
 
     assert (with_claude.stdout, with_claude.returncode) == (without.stdout, without.returncode)
     assert without.returncode == 0 and without.stderr == ""
@@ -472,6 +543,10 @@ def test_runs_counts_each_record_that_parses_but_cannot_be_added(world, tmp_path
     on_dirty_json = _json_of(_runs(world, dirty, world["E"], "--json"))
     assert on_dirty_json["coverage"] == {**RUNS_COVERAGE_JSON_AT_BASE, "unreadable_lines": 1}
     assert on_dirty_json["rows"] == _json_of(_runs(world, clean, world["E"], "--json"))["rows"]
+    statement = _statement(_runs_raw(world, dirty, world["E"]).stdout)
+    clean_statement = _statement(_runs_raw(world, clean, world["E"]).stdout)
+    assert RUN_FIGURES.format(files=3, records=RUNS_RECORDS_REFERENCE, lines=1) in statement
+    assert PARTIAL_READ in statement and COMPLETE_READ in clean_statement
 
 
 @pytest.mark.parametrize("line", UNADDABLE_LINES[:2])
@@ -599,6 +674,11 @@ def test_json_differs_from_clean_only_in_count_members_equal_to_one_in_total(
         dirty_coverage, clean_coverage = dirty_run["coverage"], clean_run["coverage"]
         rows_dirty, rows_clean = dirty_run["rows"], clean_run["rows"]
 
+    if command == "runs":
+        raw = [_json_of(_runs_raw(world, root, world["E"], "--json"))["coverage"]
+               for root in (projects, clean)]
+        assert raw[0]["unreadable_lines"] - raw[1]["unreadable_lines"] == 1
+        assert raw[0]["records_read"] == raw[1]["records_read"] or fixture == "deleted"
     added = {k: v for k, v in dirty_coverage.items() if k not in clean_coverage}
     assert {k: v for k, v in dirty_coverage.items() if k in clean_coverage} == clean_coverage
     assert all(k.startswith("unreadable_") for k in added)
@@ -619,6 +699,11 @@ def test_clean_coverage_text_and_json_equal_the_baseline(world, tmp_path):
     )
     assert _steps_coverage(world, clean) == [STEPS_COVERAGE_JSON_AT_BASE]
     assert (runs.stderr, steps.stderr) == ("", "")
+    statement = _statement(_runs_raw(world, clean, world["E"]).stdout)
+    assert statement[1:3] == [
+        RUN_FIGURES.format(files=3, records=RUNS_RECORDS_REFERENCE, lines=0),
+        COMPLETE_READ,
+    ]
 
 
 @pytest.mark.parametrize("line", MALFORMED_GOVERNED_LINES)
@@ -632,6 +717,8 @@ def test_malformed_governed_fields_never_stop_either_command(world, tmp_path, li
 
     assert runs["coverage"]["unreadable_lines"] == 1
     assert steps["unreadable_lines"] == 1
+    raw = json.loads(_runs_raw(world, dirty, world["E"], "--json").stdout)["coverage"]
+    assert (raw["unreadable_lines"], raw["records_read"]) == (1, RUNS_RECORDS_REFERENCE)
     clean = _fresh(world, tmp_path, "clean")
     assert runs["rows"] == _json_of(_runs(world, clean, world["E"], "--json"))["rows"]
     figures = {k: v for k, v in steps.items() if k != "unreadable_lines"}
@@ -789,6 +876,9 @@ def test_a_date_with_no_offset_never_stops_runs_and_is_read(world, tmp_path):
     assert done.returncode == 0 and done.stderr == ""
     assert _coverage_lines(done.stdout) == [RUNS_COVERAGE_AT_BASE]
     assert "claude-probe: input=1 " in done.stdout
+    statement = _statement(_runs_raw(world, dirty, world["E"]).stdout)
+    assert COMPLETE_READ in statement
+    assert RUN_FIGURES.format(files=3, records=RUNS_RECORDS_REFERENCE + 1, lines=0) in statement
     assert _json_of(_runs(world, dirty, world["E"], "--json"))["coverage"] == (
         RUNS_COVERAGE_JSON_AT_BASE
     )
@@ -866,7 +956,21 @@ def test_context_json_equals_clean_on_R_and_on_R_plus_bad_json_lines(world, tmp_
     assert on_clean.returncode == on_dirty.returncode == 0
     assert on_clean.stderr == on_dirty.stderr == ""
     clean_payload, dirty_payload = json.loads(on_clean.stdout), json.loads(on_dirty.stdout)
+    assert list(clean_payload) == list(dirty_payload) == [
+        "transcript", "context_size", "unreadable_lines", "coverage",
+    ]
     assert (clean_payload.pop("unreadable_lines"), dirty_payload.pop("unreadable_lines")) == (0, 2)
+    clean_coverage, dirty_coverage = clean_payload.pop("coverage"), dirty_payload.pop("coverage")
+    assert list(clean_coverage) == list(dirty_coverage) == [
+        "files_read", "records_read", "files_not_read", "unreadable_lines",
+    ]
+    assert (
+        clean_coverage.pop("unreadable_lines"),
+        dirty_coverage.pop("unreadable_lines"),
+    ) == (0, 2)
+    assert clean_coverage == dirty_coverage == {
+        "files_read": 1, "records_read": 7, "files_not_read": [],
+    }
     assert json.dumps(clean_payload).replace(str(clean), "<R>") == (
         json.dumps(dirty_payload).replace(str(dirty), "<R>")
     )
@@ -1019,14 +1123,33 @@ def test_context_command_on_every_case_of_the_station(world, tmp_path):
     under_file = f"{clean}/x.jsonl"
     base_members = ["transcript", "context_size", "unreadable_lines"]
     old_unknown = "Context size: unknown — no assistant usage read from {path}"
+    nothing_there = "nothing was there when ka-telemetry went to read it"
+    next_action = "Run this command again with the path to a transcript file."
+
+    def read(path, records, lines):
+        figures = RUN_FIGURES.format(files=1, records=records, lines=lines)
+        verdict = COMPLETE_READ if lines == 0 else PARTIAL_READ
+        read_line = f"ka-telemetry read {path} to its end, so no file was left unread."
+        return [figures, read_line, verdict], {
+            "files_read": 1, "records_read": records, "files_not_read": [],
+            "unreadable_lines": lines,
+        }
+
+    def not_read(path, reason, line):
+        return [RUN_FIGURES.format(files=0, records=0, lines=0), line, PARTIAL_READ], {
+            "files_read": 0, "records_read": 0,
+            "files_not_read": [{"file": str(path), "reason": reason}], "unreadable_lines": 0,
+        }
+
     cases = [
-        (clean, "Context size: 34224 tokens", 34224, 0, base_members),
+        (clean, "Context size: 34224 tokens", 34224, 0, base_members, read(clean, 7, 0)),
         (
             dirty,
             "Context size: 34224 tokens — 2 unreadable lines skipped in this transcript",
             34224,
             2,
             base_members,
+            read(dirty, 7, 2),
         ),
         (
             only_bad,
@@ -1034,6 +1157,7 @@ def test_context_command_on_every_case_of_the_station(world, tmp_path):
             None,
             1,
             base_members,
+            read(only_bad, 0, 1),
         ),
         (
             directory,
@@ -1042,25 +1166,54 @@ def test_context_command_on_every_case_of_the_station(world, tmp_path):
             None,
             0,
             [*base_members, "unreadable_transcripts"],
+            not_read(
+                directory,
+                "Is a directory",
+                f"Not read: {directory} — ka-telemetry could not read it: Is a directory.",
+            ),
         ),
-        (missing, old_unknown.format(path=missing), None, 0, base_members),
-        (under_file, old_unknown.format(path=under_file), None, 0, base_members),
+        (
+            missing,
+            old_unknown.format(path=missing),
+            None,
+            0,
+            base_members,
+            not_read(
+                missing, nothing_there, f"Not read: {missing} — {nothing_there}. {next_action}"
+            ),
+        ),
+        (
+            under_file,
+            old_unknown.format(path=under_file),
+            None,
+            0,
+            base_members,
+            not_read(
+                under_file,
+                nothing_there,
+                f"Not read: {under_file} — {nothing_there}. {next_action}",
+            ),
+        ),
     ]
 
-    for path, text, size, lines, members in cases:
+    for path, first_line, size, lines, members, (statement_lines, coverage) in cases:
         as_text = _context_text(world, str(path))
         as_json = _command(world, world["E"], "context", str(path), "--json")
 
         assert (as_text.returncode, as_text.stderr) == (0, "")
-        assert as_text.stdout == text + "\n"
+        assert as_text.stdout == "\n".join([first_line, *statement_lines]) + "\n"
         assert (as_json.returncode, as_json.stderr) == (0, "")
         payload = json.loads(as_json.stdout)
-        assert list(payload) == members
+        assert list(payload) == [*members, "coverage"]
         assert (payload["transcript"], payload["context_size"], payload["unreadable_lines"]) == (
             str(path),
             size,
             lines,
         )
+        assert payload["coverage"] == coverage
+        assert list(payload["coverage"]) == [
+            "files_read", "records_read", "files_not_read", "unreadable_lines",
+        ]
         if "unreadable_transcripts" in payload:
             assert payload["unreadable_transcripts"] == 1
 
@@ -1177,8 +1330,13 @@ def test_runs_reference_outputs_are_byte_identical(world):
         arg for session in json.loads((PARITY / "named_sessions.json").read_text())
         for arg in ("--session", session)
     ]
-    text = _runs(world, world["R"], world["E"], *named)
-    as_json = _runs(world, world["R"], world["E"], *named, "--json")
+    listing = "tests/parity/agents.json"
+    text = _runs_raw(
+        world, world["R"], world["E"], *named, agents_json=listing, cwd=PRODUCT_ROOT
+    )
+    as_json = _runs_raw(
+        world, world["R"], world["E"], *named, "--json", agents_json=listing, cwd=PRODUCT_ROOT
+    )
 
     assert (text.returncode, as_json.returncode) == (0, 0), (text.stderr, as_json.stderr)
     assert text.stdout == adjusted_runs_table()
@@ -1231,8 +1389,723 @@ def test_steps_command_counts_a_shared_response_once_and_states_how_many(world, 
 
 
 def test_steps_reference_outputs_stay_byte_identical_on_the_real_command(world):
-    text = _steps(world, world["R"], world["E"])
-    as_json = _steps(world, world["R"], world["E"], "--json")
+    text = _steps_raw(world, world["R"], world["E"])
+    as_json = _steps_raw(world, world["R"], world["E"], "--json")
 
     assert text.stdout == (PARITY / "expected" / "steps.txt").read_text()
     assert as_json.stdout == (PARITY / "expected" / "steps.json").read_text()
+
+
+# ── `runs` states its coverage ───────────────────────────────────────────────
+#
+# The words below are `change_text.md`'s, verbatim; they are pinned here and not read from the
+# change folder, because a test reads only what is committed beside it.
+
+COMPLETE_READ = "Everything the figures above come from was read, with no line unreadable."
+PARTIAL_READ = "The figures above leave out what this report could not read."
+STREAM_PURPOSE = (
+    "To point at the per-agent report for each session that sent telemetry, ka-telemetry"
+)
+STREAM_READ = f"{STREAM_PURPOSE} read ~/.ka-telemetry/logs.jsonl."
+STREAM_NOTHING = (
+    f"{STREAM_PURPOSE} looked for ~/.ka-telemetry/logs.jsonl, and nothing was there."
+)
+STREAM_COULD_NOT = (
+    f"{STREAM_PURPOSE} tried to read ~/.ka-telemetry/logs.jsonl and could not: {{reason}}. "
+    "Run this command again once it can be read."
+)
+NOT_READ_FAILED = (
+    "Not read: {file} — ka-telemetry could not read it: {reason}. "
+    "Run this command again once it can be read."
+)
+NOT_THERE = "Not read: {file} — nothing was there when ka-telemetry went to read it."
+NO_COST_LINE = (
+    "This report carries no cost, because ka-telemetry never computes a cost from tokens."
+)
+RUNS_FILES_READ_REFERENCE = 3
+RUNS_RECORDS_REFERENCE = 15
+RUN_FIGURES = "Transcripts read: {files}. Records read: {records}. Unreadable lines: {lines}."
+LISTING_LINE = "The list of background runs was read from {listing}."
+RUNS_JSON_COVERAGE_ORDER = [
+    "read", "unreadable", "total", "unreadable_ids", "unreadable_reasons", "dropped_no_session",
+    "listed", "named", "unreadable_directories", "unreadable_lines", "files_read",
+    "records_read", "files_not_read", "listing_file",
+]
+
+
+def _non_blank(path: Path) -> int:
+    return sum(1 for line in path.read_text().splitlines() if line.strip())
+
+
+def _scratch_copy(world, tmp_path: Path) -> Path:
+    copy = tmp_path / "projects"
+    shutil.copytree(world["R"], copy)
+    return copy
+
+
+def _statement(text: str) -> list[str]:
+    """The lines the report prints after its no-cost line and any pointer lines."""
+    lines = text.splitlines()
+    last_note = max(
+        index for index, line in enumerate(lines) if line == NO_COST_LINE or POINTER in line
+    )
+    return lines[last_note + 1 :]
+
+
+def _stream_home(root: Path, name: str, kind: str) -> Path:
+    home = _home(root, name)
+    if kind == "absent":
+        return home
+    stream = home / ".ka-telemetry"
+    stream.mkdir()
+    if kind == "directory":
+        (stream / "logs.jsonl").mkdir()
+    elif kind == "empty":
+        (stream / "logs.jsonl").write_text("")
+    else:
+        (stream / "logs.jsonl").write_text(_api_request_line(RUN_SESSION) + "\n")
+    return home
+
+
+def test_runs_clean_scratch_states_its_coverage_with_the_empty_listing_text_and_json(
+    world, tmp_path
+):
+    listing = tmp_path / "empty-listing.json"
+    listing.write_text("[]")
+
+    text = _runs_raw(world, world["R"], world["E"], agents_json=listing)
+    as_json = _runs_raw(world, world["R"], world["E"], "--json", agents_json=listing)
+
+    assert (text.returncode, text.stderr) == (0, "")
+    assert "No runs read." in text.stdout
+    assert _statement(text.stdout) == [
+        LISTING_LINE.format(listing=listing),
+        RUN_FIGURES.format(files=0, records=0, lines=0),
+        COMPLETE_READ,
+    ]
+    assert "logs.jsonl" not in text.stdout
+    assert (as_json.returncode, as_json.stderr) == (0, "")
+    coverage = json.loads(as_json.stdout)["coverage"]
+    assert list(coverage) == RUNS_JSON_COVERAGE_ORDER
+    assert (coverage["files_read"], coverage["records_read"], coverage["files_not_read"]) == (
+        0, 0, [],
+    )
+    assert coverage["listing_file"] == str(listing)
+    assert "logs.jsonl" not in as_json.stdout
+
+
+def test_runs_clean_scratch_states_its_coverage_with_the_reference_listing_text_and_json(world):
+    text = _runs_raw(world, world["R"], world["E"])
+    as_json = _runs_raw(world, world["R"], world["E"], "--json")
+
+    assert (text.returncode, text.stderr) == (0, "")
+    assert _statement(text.stdout) == [
+        LISTING_LINE.format(listing=AGENTS_JSON),
+        RUN_FIGURES.format(
+            files=RUNS_FILES_READ_REFERENCE, records=RUNS_RECORDS_REFERENCE, lines=0
+        ),
+        COMPLETE_READ,
+        STREAM_NOTHING,
+    ]
+    coverage = json.loads(as_json.stdout)["coverage"]
+    assert list(coverage) == RUNS_JSON_COVERAGE_ORDER
+    assert coverage["files_read"] == RUNS_FILES_READ_REFERENCE
+    assert coverage["records_read"] == RUNS_RECORDS_REFERENCE
+    assert coverage["unreadable_reasons"] == []
+    assert coverage["unreadable_directories"] == []
+    assert coverage["unreadable_lines"] == 0
+    assert coverage["listing_file"] == str(AGENTS_JSON)
+    assert "logs.jsonl" not in as_json.stdout
+
+
+def test_runs_names_the_listing_exactly_as_given(world, tmp_path):
+    home = world["E"]
+    shutil.copy(AGENTS_JSON, home / "agents.json")
+
+    text = _command(
+        world, home, "runs", "--agents-json", "./agents.json", "--projects-root", str(world["R"])
+    )
+
+    assert LISTING_LINE.format(listing="./agents.json") in text.stdout.splitlines()
+
+
+def test_runs_names_a_transcript_that_is_a_directory_with_its_os_reason(world, tmp_path):
+    projects = _scratch_copy(world, tmp_path)
+    transcript = projects / KENSAI / f"{RUN_SESSION}.jsonl"
+    remaining = RUNS_RECORDS_REFERENCE - _non_blank(transcript)
+    transcript.unlink()
+    transcript.mkdir()
+
+    text = _runs_raw(world, projects, world["E"])
+    as_json = _runs_raw(world, projects, world["E"], "--json")
+
+    assert (text.returncode, text.stderr) == (0, "")
+    assert "Traceback" not in text.stdout + as_json.stdout
+    assert any(
+        line.startswith("Coverage:") and f"{RUN_SESSION} (could not be opened)" in line
+        for line in text.stdout.splitlines()
+    )
+    statement = _statement(text.stdout)
+    assert RUN_FIGURES.format(files=2, records=remaining, lines=0) in statement
+    assert NOT_READ_FAILED.format(file=transcript, reason="Is a directory") in statement
+    assert PARTIAL_READ in statement and COMPLETE_READ not in statement
+    assert as_json.stderr == ""
+    coverage = json.loads(as_json.stdout)["coverage"]
+    assert coverage["files_read"] == 2
+    assert coverage["files_not_read"] == [{"file": str(transcript), "reason": "Is a directory"}]
+
+
+def test_runs_a_never_found_run_names_no_file_and_blocks_the_everything_read_claim(
+    world, tmp_path
+):
+    projects = _scratch_copy(world, tmp_path)
+    (projects / KENSAI / f"{RUN_SESSION}.jsonl").unlink()
+
+    text = _runs_raw(world, projects, world["E"])
+    as_json = _runs_raw(world, projects, world["E"], "--json")
+
+    statement = _statement(text.stdout)
+    assert not any(line.startswith("Not read:") for line in statement)
+    assert PARTIAL_READ in statement and COMPLETE_READ not in statement
+    assert any(f"{RUN_SESSION} (" in line for line in text.stdout.splitlines())
+    coverage = json.loads(as_json.stdout)["coverage"]
+    assert coverage["files_not_read"] == []
+    assert coverage["unreadable_ids"] == [RUN_SESSION]
+
+
+@pytest.mark.parametrize("home_name", ["E"])
+def test_runs_counts_an_invalid_json_line_and_a_wrong_kind_line_in_both_forms(
+    world, tmp_path, home_name
+):
+    projects = _scratch_copy(world, tmp_path)
+    transcript = projects / KENSAI / f"{RUN_SESSION}.jsonl"
+    with transcript.open("a") as handle:
+        handle.write('not json\n"x"\n')
+    home = world[home_name]
+
+    clean = _runs_raw(world, world["R"], home)
+    text = _runs_raw(world, projects, home)
+    as_json = _runs_raw(world, projects, home, "--json")
+    clean_json = _runs_raw(world, world["R"], home, "--json")
+
+    assert (text.returncode, text.stderr) == (0, "")
+    assert "Traceback" not in text.stdout + as_json.stdout
+    statement = _statement(text.stdout)
+    assert RUN_FIGURES.format(files=3, records=RUNS_RECORDS_REFERENCE, lines=2) in statement
+    assert PARTIAL_READ in statement
+    assert "2 unreadable lines skipped in the transcripts read" in text.stdout
+    coverage, clean_coverage = (json.loads(x.stdout)["coverage"] for x in (as_json, clean_json))
+    assert coverage["unreadable_lines"] == 2
+    assert coverage["records_read"] == clean_coverage["records_read"]
+    assert json.loads(as_json.stdout)["rows"] == json.loads(clean_json.stdout)["rows"]
+    def token_lines(shown: str) -> list[str]:
+        return [line for line in shown.splitlines() if line.startswith("  claude")]
+
+    assert token_lines(text.stdout) == token_lines(clean.stdout)
+
+
+@pytest.mark.parametrize("kind", ["absent", "empty", "readable", "directory"])
+def test_runs_stream_state_is_named_for_each_state_and_never_changes_the_verdict(
+    world, tmp_path, kind
+):
+    home = _stream_home(tmp_path, "home", kind)
+
+    done = _runs_raw(world, world["R"], home)
+
+    expected = {
+        "absent": STREAM_NOTHING,
+        "empty": STREAM_READ,
+        "readable": STREAM_READ,
+        "directory": STREAM_COULD_NOT.format(reason="Is a directory"),
+    }[kind]
+    statement = _statement(done.stdout)
+    assert (done.returncode, done.stderr) == (0, "")
+    assert statement[-1] == expected
+    assert statement[:3] == [
+        LISTING_LINE.format(listing=AGENTS_JSON),
+        RUN_FIGURES.format(files=3, records=RUNS_RECORDS_REFERENCE, lines=0),
+        COMPLETE_READ,
+    ]
+    assert (POINTER + RUN_SESSION in done.stdout) == (kind == "readable")
+
+
+def test_runs_names_the_stream_with_a_literal_tilde_under_different_homes(world, tmp_path):
+    first = _stream_home(tmp_path, "one", "absent")
+    second = _stream_home(tmp_path, "two", "readable")
+
+    lines = [_runs_raw(world, world["R"], home).stdout.splitlines()[-1] for home in (first, second)]
+
+    assert lines == [STREAM_NOTHING, STREAM_READ]
+    assert str(first) not in lines[0] and str(second) not in lines[1]
+
+
+def test_runs_json_reads_no_stream_and_a_report_with_no_run_names_none(world, tmp_path):
+    home = _stream_home(tmp_path, "home", "directory")
+    empty = tmp_path / "empty.json"
+    empty.write_text("[]")
+
+    as_json = _runs_raw(world, world["R"], home, "--json")
+    no_run = _runs_raw(world, world["R"], home, agents_json=empty)
+
+    assert "logs.jsonl" not in as_json.stdout
+    assert "logs.jsonl" not in no_run.stdout
+
+
+def test_runs_named_listing_file_adds_nothing_to_the_file_or_record_figures(world, tmp_path):
+    empty = tmp_path / "empty.json"
+    empty.write_text("[]")
+    sessions = []
+    for row in json.loads(AGENTS_JSON.read_text()):
+        if "sessionId" in row:
+            sessions += ["--session", row["sessionId"]]
+
+    listed = json.loads(_runs_raw(world, world["R"], world["E"], "--json").stdout)["coverage"]
+    named = json.loads(
+        _runs_raw(world, world["R"], world["E"], "--json", *sessions, agents_json=empty).stdout
+    )["coverage"]
+
+    assert (named["files_read"], named["records_read"]) == (
+        listed["files_read"], listed["records_read"],
+    )
+    assert (named["listing_file"], listed["listing_file"]) == (str(empty), str(AGENTS_JSON))
+
+
+def test_runs_text_keeps_every_old_line_as_an_ordered_subsequence(world, tmp_path):
+    text = _runs_raw(world, world["R"], world["E"]).stdout.splitlines()
+
+    old_order = [RUNS_COVERAGE_AT_BASE, "Dropped (no sessionId): 1", NO_COST_LINE]
+    positions = [text.index(line) for line in old_order]
+    assert positions == sorted(positions)
+    assert text.index(NO_COST_LINE) == len(text) - 5
+    assert text[-5:][0] == NO_COST_LINE
+
+
+def test_runs_exit_codes_and_stderr_are_unchanged_on_the_existing_failure_fixtures(
+    world, tmp_path
+):
+    missing = tmp_path / "no-such-root"
+    under_file = tmp_path / "a-file"
+    under_file.write_text("x")
+    empty_root = tmp_path / "empty-root"
+    empty_root.mkdir()
+
+    for root in (missing, under_file / "inside", empty_root):
+        done = _runs_raw(world, root, world["E"])
+        assert (done.returncode, done.stderr) == (0, ""), root
+        statement = _statement(done.stdout)
+        assert RUN_FIGURES.format(files=0, records=0, lines=0) in statement, root
+        assert PARTIAL_READ in statement and COMPLETE_READ not in statement, root
+
+
+def test_agents_check_and_context_output_is_byte_identical(world):
+    import hashlib
+
+    stored = {
+        ("agents",): "65ab4d6f32c673d79992d9f6b047e8bff1af72f88de692b80c4e040f2deef646",
+        ("check",): "dfee53fae28da7e84da5d2982dc545f74239e5dee3495fee8da9663c8bd12ec0",
+        ("agents", "--json"): "5822ab10a1a7680e6f0efb30eb97587d53fa47b7e15c2f80bee9661c55357be3",
+        ("check", "--json"): "0335aabb557b8e9abeb940de6e132fb83507d067ea0ec4bea06ac67e5238fb40",
+    }
+    for argv, digest in stored.items():
+        command, *flags = argv
+        done = _command(world, world["E"], command, "--dir", str(DATA_SET), *flags)
+        shown = done.stdout.replace(str(DATA_SET), "tests/stream_parity")
+        assert (done.returncode, done.stderr) == (0, ""), argv
+        assert hashlib.sha256(shown.encode()).hexdigest() == digest, argv
+
+    transcript = world["R"] / KENSAI / f"{RUN_SESSION}.jsonl"
+    text = _command(world, world["E"], "context", str(transcript))
+    as_json = _command(world, world["E"], "context", "--json", str(transcript))
+    # Only `context` changes: it states its coverage after the size line it printed before.
+    assert text.stdout == (
+        "Context size: 34224 tokens\n"
+        + RUN_FIGURES.format(files=1, records=7, lines=0) + "\n"
+        + f"ka-telemetry read {transcript} to its end, so no file was left unread.\n"
+        + COMPLETE_READ + "\n"
+    )
+    assert json.loads(as_json.stdout) == {
+        "transcript": str(transcript), "context_size": 34224, "unreadable_lines": 0,
+        "coverage": {
+            "files_read": 1, "records_read": 7, "files_not_read": [], "unreadable_lines": 0,
+        },
+    }
+
+
+# ── `steps` states its coverage ──────────────────────────────────────────────
+#
+# The words are `change_text.md`'s, pinned above with the `runs` section's.
+
+STEPS_FIGURES = (
+    "Files read (journals, agent transcripts and meta files): {files}. Records read: {records}. "
+    "Unreadable lines: {lines} in agent transcripts and {journal_lines} in journals."
+)
+STEPS_FILES_READ_REFERENCE = 21
+STEPS_RECORDS_REFERENCE = 415
+STEPS_FIVE_COUNTS = (
+    "unreadable_lines", "unreadable_journal_lines", "unreadable_meta_files",
+    "unreadable_agent_transcripts", "unreadable_journal_files",
+)
+STEPS_RUN_COVERAGE_ORDER = [
+    "with_step", "without_step", "started_no_result", "files_with_no_journal_entry",
+    *STEPS_FIVE_COUNTS, "files_read", "records_read", "files_not_read",
+]
+STEPS_TOP_COVERAGE_ORDER = ["files_read", "records_read", "files_not_read", *STEPS_FIVE_COUNTS]
+STEPS_TOP_ORDER = ["fallback", "span", "runs", "unreadable_directories", "coverage"]
+SECOND_AGENT = "a53ef7efd8c468bad"
+needs_a_user_who_is_not_root = pytest.mark.skipif(
+    os.geteuid() == 0, reason="root can enter a directory whose mode is 000"
+)
+
+
+def _steps_figures(files, records, lines=0, journal_lines=0) -> str:
+    return STEPS_FIGURES.format(
+        files=files, records=records, lines=lines, journal_lines=journal_lines
+    )
+
+
+def _top_coverage(done) -> dict:
+    assert done.stderr == ""
+    return json.loads(done.stdout)["coverage"]
+
+
+def test_steps_clean_scratch_states_its_coverage_text_and_json(world):
+    text = _steps_raw(world, world["R"], world["E"])
+    as_json = _steps_raw(world, world["R"], world["E"], "--json")
+
+    assert (text.returncode, text.stderr) == (0, "")
+    assert _statement(text.stdout) == [
+        _steps_figures(STEPS_FILES_READ_REFERENCE, STEPS_RECORDS_REFERENCE),
+        COMPLETE_READ,
+        STREAM_NOTHING,
+    ]
+    assert (as_json.returncode, as_json.stderr) == (0, "")
+    document = json.loads(as_json.stdout)
+    assert list(document["coverage"]) == STEPS_TOP_COVERAGE_ORDER
+    top = document["coverage"]
+    assert (top["files_read"], top["records_read"], top["files_not_read"]) == (21, 415, [])
+    assert [top[name] for name in STEPS_FIVE_COUNTS] == [0] * 5
+    assert document["unreadable_directories"] == []
+    (run,) = document["runs"]
+    assert list(run["coverage"]) == STEPS_RUN_COVERAGE_ORDER
+    assert (run["coverage"]["files_read"], run["coverage"]["records_read"]) == (21, 415)
+    assert run["coverage"]["files_not_read"] == []
+    assert [run["coverage"][name] for name in STEPS_FIVE_COUNTS] == [0] * 5
+    assert "logs.jsonl" not in as_json.stdout
+
+
+def test_steps_names_an_agent_transcript_that_is_a_directory_with_its_os_reason(world, tmp_path):
+    projects = _fresh(world, tmp_path)
+    transcript = _workflow(projects) / f"agent-{AGENT}.jsonl"
+    remaining = STEPS_RECORDS_REFERENCE - _non_blank(transcript)
+    transcript.unlink()
+    transcript.mkdir()
+
+    text = _steps_raw(world, projects, world["E"])
+    as_json = _steps_raw(world, projects, world["E"], "--json")
+
+    assert (text.returncode, text.stderr) == (0, "")
+    assert "Traceback" not in text.stdout + as_json.stdout
+    assert _coverage_lines(text.stdout) == [STEPS_COVERAGE_AT_BASE + TRANSCRIPT_ONE]
+    statement = _statement(text.stdout)
+    assert statement[0] == _steps_figures(20, remaining)
+    assert NOT_READ_FAILED.format(file=transcript, reason="Is a directory") in statement
+    assert PARTIAL_READ in statement and COMPLETE_READ not in statement
+    assert as_json.stderr == ""
+    document = json.loads(as_json.stdout)
+    entry = {"file": str(transcript), "reason": "Is a directory"}
+    for counted in (document["coverage"], document["runs"][0]["coverage"]):
+        assert counted["files_read"] == 20
+        assert counted["files_not_read"] == [entry]
+        assert counted["unreadable_agent_transcripts"] == 1
+
+
+def test_steps_counts_appended_unreadable_lines_in_the_run_and_at_the_top_level(world, tmp_path):
+    clean = _fresh(world, tmp_path, "clean")
+    dirty = _fresh(world, tmp_path, "dirty")
+    _append(_workflow(dirty) / f"agent-{AGENT}.jsonl", BAD_LINE, '"x"', "5")
+
+    text = _steps_raw(world, dirty, world["E"])
+    clean_json = json.loads(_steps_raw(world, clean, world["E"], "--json").stdout)
+    dirty_json = json.loads(_steps_raw(world, dirty, world["E"], "--json").stdout)
+
+    assert (text.returncode, text.stderr) == (0, "")
+    statement = _statement(text.stdout)
+    assert statement[0] == _steps_figures(21, 415, lines=3)
+    assert PARTIAL_READ in statement
+    for before, after in (
+        (clean_json["coverage"], dirty_json["coverage"]),
+        (clean_json["runs"][0]["coverage"], dirty_json["runs"][0]["coverage"]),
+    ):
+        assert after["unreadable_lines"] == before["unreadable_lines"] + 3 == 3
+        assert {k: v for k, v in after.items() if k != "unreadable_lines"} == {
+            k: v for k, v in before.items() if k != "unreadable_lines"
+        }
+    assert dirty_json["runs"][0]["rows"] == clean_json["runs"][0]["rows"]
+
+
+def test_steps_top_level_figures_equal_the_sums_of_the_per_run_figures(world, tmp_path):
+    projects = _fresh(world, tmp_path)
+    first = _workflow(projects)
+    second = first.parent / "wf_second"
+    shutil.copytree(first, second)
+    _own_response_ids(second)
+    _append(second / "journal.jsonl", BAD_LINE)
+    (first / f"agent-{AGENT}.jsonl").unlink()
+    (first / f"agent-{AGENT}.jsonl").mkdir()
+    (second / f"agent-{SECOND_AGENT}.jsonl").unlink()
+    (second / f"agent-{SECOND_AGENT}.jsonl").mkdir()
+
+    text = _steps_raw(world, projects, world["E"])
+    document = json.loads(_steps_raw(world, projects, world["E"], "--json").stdout)
+
+    runs = document["runs"]
+    assert [run["wf_id"] for run in runs] == [WORKFLOW, "wf_second"]
+    top = document["coverage"]
+    for name in ("files_read", "records_read", *STEPS_FIVE_COUNTS):
+        assert top[name] == sum(run["coverage"][name] for run in runs), name
+    assert top["files_read"] == 20 + 20 and top["unreadable_journal_lines"] == 1
+    assert top["unreadable_agent_transcripts"] == 2
+    assert top["files_not_read"] == [
+        entry for run in runs for entry in run["coverage"]["files_not_read"]
+    ]
+    assert [Path(entry["file"]).name for entry in top["files_not_read"]] == [
+        f"agent-{AGENT}.jsonl", f"agent-{SECOND_AGENT}.jsonl",
+    ]
+    statement = _statement(text.stdout)
+    assert statement[0] == _steps_figures(
+        top["files_read"], top["records_read"], lines=0, journal_lines=1
+    )
+    assert len([line for line in statement if line.startswith("Not read:")]) == 2
+
+
+def test_steps_json_coverage_is_present_for_an_empty_report_and_a_diagnostics_only_report(
+    world, tmp_path
+):
+    """The three empty roots here; the diagnostics-only root, which needs a directory the user
+    cannot enter, is the next test."""
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    under_file = tmp_path / "a-file"
+    under_file.write_text("x")
+    for root in (empty, tmp_path / "missing", under_file / "inside"):
+        document = json.loads(_steps_raw(world, root, world["E"], "--json").stdout)
+
+        assert list(document) == STEPS_TOP_ORDER, root
+        assert list(document["coverage"]) == STEPS_TOP_COVERAGE_ORDER, root
+        assert document["runs"] == [] and document["unreadable_directories"] == [], root
+        assert document["coverage"]["files_read"] == 0, root
+        assert document["coverage"]["files_not_read"] == [], root
+        text = _statement(_steps_raw(world, root, world["E"]).stdout)
+        assert text == [_steps_figures(0, 0), COMPLETE_READ], root
+
+
+@needs_a_user_who_is_not_root
+def test_steps_json_coverage_is_present_for_a_diagnostics_only_report(world, tmp_path):
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    locked.chmod(0)
+    try:
+        done = _steps_raw(world, locked, world["E"], "--json")
+        text = _steps_raw(world, locked, world["E"])
+    finally:
+        locked.chmod(0o755)
+
+    document = json.loads(done.stdout)
+    assert (done.returncode, done.stderr) == (0, "")
+    assert list(document) == STEPS_TOP_ORDER
+    assert list(document["coverage"]) == STEPS_TOP_COVERAGE_ORDER
+    assert [entry["directory"] for entry in document["unreadable_directories"]] == [str(locked)]
+    assert document["coverage"]["files_read"] == 0
+    statement = _statement(text.stdout)
+    assert PARTIAL_READ in statement and COMPLETE_READ not in statement
+
+
+def test_steps_text_statement_is_printed_once_and_each_run_coverage_line_is_unchanged(
+    world, tmp_path
+):
+    projects = _fresh(world, tmp_path)
+    first = _workflow(projects)
+    shutil.copytree(first, first.parent / "wf_second")
+    _own_response_ids(first.parent / "wf_second")
+    _append(first.parent / "wf_second" / "journal.jsonl", BAD_LINE)
+
+    full = _steps_raw(world, projects, world["E"])
+    older = _steps(world, projects, world["E"])
+
+    lines = full.stdout.splitlines()
+    assert full.stdout.startswith(older.stdout)
+    assert _coverage_lines(full.stdout) == _coverage_lines(older.stdout) == [
+        STEPS_COVERAGE_AT_BASE, STEPS_COVERAGE_AT_BASE + JOURNAL_ONE,
+    ]
+    assert sum(line.startswith("Files read (") for line in lines) == 1
+    assert sum(line in (COMPLETE_READ, PARTIAL_READ) for line in lines) == 1
+    assert sum(line.startswith(STREAM_PURPOSE) for line in lines) == 1
+    assert lines[-4] == NO_COST_LINE
+    assert PARTIAL_READ in lines
+
+
+@needs_a_user_who_is_not_root
+def test_steps_everything_read_is_not_claimed_when_an_agent_directory_cannot_be_listed(
+    world, tmp_path
+):
+    projects = _fresh(world, tmp_path)
+    workflow = _workflow(projects)
+    workflow.chmod(0o100)  # no listing, but every file in it can still be opened by name
+    try:
+        text = _steps_raw(world, projects, world["E"])
+        as_json = _steps_raw(world, projects, world["E"], "--json")
+    finally:
+        workflow.chmod(0o755)
+
+    statement = _statement(text.stdout)
+    assert (text.returncode, text.stderr) == (0, "")
+    assert statement[0] == _steps_figures(21, 415)
+    assert PARTIAL_READ in statement and COMPLETE_READ not in statement
+    document = json.loads(as_json.stdout)
+    assert [entry["directory"] for entry in document["unreadable_directories"]] == [str(workflow)]
+    assert document["coverage"]["files_not_read"] == []
+    assert document["coverage"]["unreadable_agent_transcripts"] == 0
+
+
+@pytest.mark.parametrize("kind", ["absent", "empty", "readable", "directory"])
+def test_steps_stream_state_is_named_for_each_state_and_never_changes_the_verdict(
+    world, tmp_path, kind
+):
+    home = (
+        _home(tmp_path, "home", FLOW_SESSION)
+        if kind == "readable"
+        else _stream_home(tmp_path, "home", kind)
+    )
+
+    done = _steps_raw(world, world["R"], home)
+    as_json = _steps_raw(world, world["R"], home, "--json")
+
+    expected = {
+        "absent": STREAM_NOTHING,
+        "empty": STREAM_READ,
+        "readable": STREAM_READ,
+        "directory": STREAM_COULD_NOT.format(reason="Is a directory"),
+    }[kind]
+    statement = _statement(done.stdout)
+    assert (done.returncode, done.stderr) == (0, "")
+    assert statement[-1] == expected
+    assert statement[:2] == [_steps_figures(21, 415), COMPLETE_READ]
+    assert (POINTER + FLOW_SESSION in done.stdout) == (kind == "readable")
+    assert "logs.jsonl" not in as_json.stdout
+    assert json.loads(as_json.stdout)["coverage"]["files_read"] == 21
+
+
+def test_steps_wf_selects_one_workflow_and_a_miss_keeps_exit_1_and_its_stderr(world, tmp_path):
+    projects = _fresh(world, tmp_path)
+    first = _workflow(projects)
+    shutil.copytree(first, first.parent / "wf_second")
+    _own_response_ids(first.parent / "wf_second")
+    _append(first.parent / "wf_second" / "journal.jsonl", BAD_LINE)
+
+    chosen = _steps_raw(world, projects, world["E"], "--wf", "wf_second")
+    chosen_json = json.loads(
+        _steps_raw(world, projects, world["E"], "--json", "--wf", WORKFLOW).stdout
+    )
+    miss = _steps_raw(world, projects, world["E"], "--wf", "wf_nope")
+    miss_json = _steps_raw(world, projects, world["E"], "--json", "--wf", "wf_nope")
+
+    assert (chosen.returncode, chosen.stderr) == (0, "")
+    assert _statement(chosen.stdout)[0] == _steps_figures(21, 415, journal_lines=1)
+    assert chosen_json["coverage"]["files_read"] == 21
+    assert [run["wf_id"] for run in chosen_json["runs"]] == [WORKFLOW]
+    for failed in (miss, miss_json):
+        assert failed.returncode == 1
+        assert failed.stdout == ""
+        assert failed.stderr.startswith("error: no workflow run found for --wf wf_nope under ")
+        assert len(failed.stderr.splitlines()) == 1
+
+
+@needs_a_user_who_is_not_root
+def test_steps_exit_codes_and_stderr_are_unchanged_on_the_mode_000_fixture(world, tmp_path):
+    projects = _fresh(world, tmp_path)
+    journal = _workflow(projects) / "journal.jsonl"
+    journal.chmod(0)
+    try:
+        done = _steps_raw(world, projects, world["E"])
+    finally:
+        journal.chmod(0o644)
+
+    assert (done.returncode, done.stderr) == (0, "")
+    assert NOT_READ_FAILED.format(file=journal, reason="Permission denied") in _statement(
+        done.stdout
+    )
+
+
+def test_steps_exit_codes_and_stderr_are_unchanged_on_the_existing_failure_fixtures(
+    world, tmp_path
+):
+    missing = tmp_path / "no-such-root"
+    under_file = tmp_path / "a-file"
+    under_file.write_text("x")
+    empty_root = tmp_path / "empty-root"
+    empty_root.mkdir()
+
+    for root in (missing, under_file / "inside", empty_root):
+        done = _steps_raw(world, root, world["E"])
+        assert (done.returncode, done.stderr) == (0, ""), root
+        assert "No workflow runs read." in done.stdout, root
+        assert _statement(done.stdout) == [_steps_figures(0, 0), COMPLETE_READ], root
+
+
+def test_steps_json_member_order_keeps_every_legacy_member_in_place(world, tmp_path):
+    projects = _fresh(world, tmp_path)
+    _append(_workflow(projects) / f"agent-{AGENT}.jsonl", "[1, 2]")
+
+    document = json.loads(_steps_raw(world, projects, world["E"], "--json").stdout)
+    older = json.loads(_steps(world, projects, world["E"], "--json").stdout)
+
+    assert list(document) == STEPS_TOP_ORDER
+    assert [name for name in document if name in older] == list(older)
+    for run, older_run in zip(document["runs"], older["runs"], strict=True):
+        assert list(run) == ["wf_id", "session_id", "slug", "coverage", "rows"]
+        assert list(run["coverage"]) == STEPS_RUN_COVERAGE_ORDER
+        assert [name for name in run["coverage"] if name in older_run["coverage"]] == list(
+            older_run["coverage"]
+        )
+        assert run["rows"] == older_run["rows"]
+
+
+def test_runs_documented_example_equals_what_the_command_prints(world):
+    # CP-999 and change_text.md § The two report examples in the how-to: the per-run block is the
+    # command's real output and ends with the statement as the reference set fills it (Example 1).
+    how_to = PRODUCT_ROOT / "docs" / "how-to.md"
+    document = parse_document(how_to.read_text(encoding="utf-8"), how_to)
+    (example,) = [e for e in document.examples if e.argv[1] == "runs"]
+    readme = (PRODUCT_ROOT / "README.md").read_text(encoding="utf-8")
+
+    done = _command(world, world["E"], *example.argv[1:], cwd=PRODUCT_ROOT / example.cwd)
+
+    assert (done.returncode, done.stderr) == (0, "")
+    assert done.stdout == example.expected_stdout
+    assert example.expected_stdout.splitlines()[-5:] == [
+        NO_COST_LINE,
+        LISTING_LINE.format(listing="tests/parity/agents.json"),
+        RUN_FIGURES.format(files=3, records=15, lines=0),
+        COMPLETE_READ,
+        STREAM_NOTHING,
+    ]
+    assert "Transcripts read:" not in readme
+
+
+def test_steps_documented_example_equals_what_the_command_prints(world):
+    how_to = PRODUCT_ROOT / "docs" / "how-to.md"
+    document = parse_document(how_to.read_text(encoding="utf-8"), how_to)
+    (example,) = [e for e in document.examples if e.argv[1] == "steps"]
+    readme = (PRODUCT_ROOT / "README.md").read_text(encoding="utf-8")
+
+    done = _command(world, world["E"], *example.argv[1:], cwd=PRODUCT_ROOT / example.cwd)
+
+    assert (done.returncode, done.stderr) == (0, "")
+    assert done.stdout == example.expected_stdout
+    assert example.expected_stdout.splitlines()[-4:] == [
+        NO_COST_LINE,
+        _steps_figures(21, 415),
+        COMPLETE_READ,
+        STREAM_NOTHING,
+    ]
+    assert "Files read (journals" not in readme

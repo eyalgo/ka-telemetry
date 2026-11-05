@@ -17,9 +17,8 @@ import sys
 from pathlib import Path
 
 import pytest
-from e2e.support import needs_history
+from e2e.support import held_baseline
 
-PRODUCT_ROOT = Path(__file__).resolve().parent.parent
 DATA_SET = Path(__file__).resolve().parent / "stream_parity"
 STORED_OUTPUTS = (
     "expected/agents.txt",
@@ -38,14 +37,6 @@ def _sha256(relative: str) -> str:
 
 def _manifest() -> dict:
     return json.loads((DATA_SET / "manifest.json").read_text())
-
-
-def _git(*args: str) -> str:
-    done = subprocess.run(
-        ["git", "-C", str(PRODUCT_ROOT), *args], capture_output=True, text=True, check=False
-    )
-    assert done.returncode == 0, done.stderr
-    return done.stdout.strip()
 
 
 def _attributes(attribute_list) -> dict:
@@ -99,7 +90,6 @@ def _metric_totals() -> dict[str, float]:
 
 
 def test_manifest_records_selection_reduction_order_commands_and_hashes():
-    needs_history()
     manifest = _manifest()
     for key in (
         "source_commits",
@@ -111,10 +101,10 @@ def test_manifest_records_selection_reduction_order_commands_and_hashes():
     ):
         assert manifest[key], key
 
-    commits = manifest["source_commits"]
-    assert _git("cat-file", "-t", commits["copy_commit"]) == "commit"
-    assert _git("rev-parse", f"{commits['copy_commit']}:agent_usage.py") == commits["oracle_blob"]
-    assert commits["dev_revision"]
+    # That the copy commit is a commit of this repository, and holds the oracle blob, is a claim
+    # about history that only a repository holding its history can make: it is made by a test the
+    # public cut leaves out.
+    assert manifest["source_commits"]["dev_revision"]
 
     assert [entry["output"] for entry in manifest["oracle_commands"]] == list(STORED_OUTPUTS)
     for entry in manifest["oracle_commands"]:
@@ -181,16 +171,12 @@ def test_expected_outputs_are_the_four_stored_outputs():
 
 @pytest.mark.parametrize("output", STORED_OUTPUTS)
 def test_stored_output_matches_the_copy_commit_reader(output, tmp_path):
-    needs_history()
     if sys.version_info < (3, 12):
         # The copy-commit reader adds costs with plain `sum`, whose float result changed in
         # Python 3.12; the stored output is what it prints on 3.12 and later.
         pytest.skip("the copy-commit reader's float sums differ before Python 3.12")
     manifest = _manifest()
-    revision = manifest["source_commits"]["copy_commit"]
-    source = _git("show", f"{revision}:agent_usage.py")
-    oracle = tmp_path / "agent_usage.py"
-    oracle.write_text(source, encoding="utf-8")
+    oracle = held_baseline("copy_commit_reader", tmp_path) / "agent_usage.py"
     arguments = [sys.executable, str(oracle), "--dir", str(DATA_SET)]
     if "compare" in output:
         comparison = manifest["comparison"]

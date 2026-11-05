@@ -16,6 +16,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from e2e.test_stream_coverage import base_command_result
+
 from e2e.support import DATA_SET, run
 
 if TYPE_CHECKING:
@@ -131,7 +133,9 @@ def _text_and_json(installed: InstalledProduct, home: Path, command: str, stream
     empty stderr."""
     outputs = []
     for flags in ((), ("--json",)):
-        result = run(installed, command, "--dir", str(stream), *more, *flags, home=home)
+        result = base_command_result(
+            run(installed, command, "--dir", str(stream), *more, *flags, home=home), cwd=home
+        )
         assert result.returncode == 0, result.stderr
         assert result.stderr == ""
         outputs.append(result.stdout)
@@ -456,7 +460,9 @@ def test_stream_parity_outputs_are_byte_identical_with_no_count(
     installed: InstalledProduct, home: Path, command, flags
 ):
     """Continuity: the reference stream holds no invalid value, so nothing is counted."""
-    result = run(installed, command, "--dir", str(DATA_SET), *flags, home=home)
+    result = base_command_result(
+        run(installed, command, "--dir", str(DATA_SET), *flags, home=home), cwd=home
+    )
 
     assert result.returncode == 0 and result.stderr == ""
     assert "invalid" not in result.stdout

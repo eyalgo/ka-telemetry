@@ -8,79 +8,88 @@ test starts can read or write the real home directory.
 from __future__ import annotations
 
 import difflib
+import hashlib
 import http.client
 import json
 import os
+import re
 import socket
 import subprocess
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import pytest
-
 if TYPE_CHECKING:
     from conftest import InstalledProduct
 
 PRODUCT_ROOT = Path(__file__).resolve().parent.parent.parent
+BASELINES = PRODUCT_ROOT / "tests" / "baselines"
+MANIFEST = "manifest.json"
+README_BASELINE = "readme_base"
 DATA_SET = PRODUCT_ROOT / "tests" / "stream_parity"
 STARTUP_SECONDS = 30
-README_BASE_COMMIT = "f2b7a6e5a89f3faea60b8c1a0a0a855f720d5eb0"
-# The recorded data sets name neutral directories and labels in place of the machine they were
-# recorded on. A test that holds a file to an older commit maps that commit's paths and bytes
-# through these first, so the renaming is the only change it allows. The recorded names are kept
-# only in the private repository, ka-telemetry-dev, the public one is cut from, beside the history those tests read.
-RECORDED_NAMES = PRODUCT_ROOT / "tests" / "recorded_names.json"
-
-
-def needs_history() -> None:
-    """Skip the calling test in the public cut, which has none of the older commits it reads."""
-    if not RECORDED_NAMES.is_file():
-        pytest.skip("no recorded names: this copy is the public cut, with no older commits to read")
-
-
-def neutral(text: str) -> str:
-    """`text` with each recorded name replaced by its neutral one."""
-    needs_history()
-    for recorded, shown in json.loads(RECORDED_NAMES.read_text(encoding="utf-8")):
-        text = text.replace(recorded, shown)
-    return text
 
 
 class BaselineMissing(AssertionError):
-    """The commit a README comparison is anchored at is not in this repository's history."""
+    """A held baseline that cannot be read: its manifest, its entry in the manifest, or a file the
+    entry lists is missing, unreadable or changed."""
 
 
-def _commits_in_history(repo: Path) -> int:
-    counted = subprocess.run(
-        ["git", "-C", str(repo), "rev-list", "--count", "HEAD"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return int(counted.stdout) if counted.returncode == 0 else 0
+def _verified_baseline(name: str, root: Path) -> dict[str, bytes]:
+    """The bytes of every file baseline `name` lists in `root`'s manifest, by path relative to the
+    baseline, once the entry and each file's sha256 have been checked. A comparison that cannot run
+    proves nothing about what it was meant to protect, so anything amiss fails by name; it never
+    skips and never asks git."""
+    manifest_path = root / MANIFEST
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as reason:
+        raise BaselineMissing(
+            f"held baseline {name!r}: its manifest {manifest_path} cannot be read: {reason}"
+        ) from reason
+    entry = manifest.get(name) if isinstance(manifest, dict) else None
+    listed = entry.get("files") if isinstance(entry, dict) else None
+    if not isinstance(listed, dict) or not listed:
+        raise BaselineMissing(
+            f"held baseline {name!r}: the manifest has no entry listing files for it"
+        )
+    contents: dict[str, bytes] = {}
+    for relative, digest in listed.items():
+        try:
+            content = (root / name / relative).read_bytes()
+        except OSError as reason:
+            raise BaselineMissing(
+                f"held baseline {name!r}: {relative} cannot be read: {reason}"
+            ) from reason
+        if hashlib.sha256(content).hexdigest() != digest:
+            raise BaselineMissing(
+                f"held baseline {name!r}: {relative} does not match its recorded sha256"
+            )
+        contents[relative] = content
+    return contents
 
 
-def base_readme(commit: str = README_BASE_COMMIT, repo: Path = PRODUCT_ROOT) -> str:
-    """The README as `commit` holds it in `repo`.
+def held_baseline(name: str, scratch: Path, root: Path = BASELINES) -> Path:
+    """Baseline `name` as the manifest lists it, copied into `scratch` (which the caller makes), and
+    `scratch` itself: the directory to put on `PYTHONPATH` for a package, or the one holding the
+    file for a single program.
 
-    A commit missing from a repository that has history fails: a comparison that cannot run proves
-    nothing about the text it was meant to protect, and a skip would hide that. A repository with
-    one commit or none is a copy, such as the ones the release check and its tests make of this
-    checkout, and has no past to compare with; there the comparison is skipped by name.
-    """
-    done = subprocess.run(
-        ["git", "-C", str(repo), "show", f"{commit}:README.md"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if done.returncode == 0:
-        return done.stdout
-    if _commits_in_history(repo) < 2:
-        pytest.skip(f"{repo} is a copy with no history, so {commit} cannot be compared with")
-    reason = done.stderr.strip()
-    raise BaselineMissing(f"{commit} is not in this repository's history: {reason}")
+    The copy is the only thing a test runs. A held program is never run in place, because loading a
+    module writes bytecode beside its source and the checkout must stay as it was."""
+    for relative, content in _verified_baseline(name, root).items():
+        target = scratch / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+    return scratch
+
+
+def base_readme(root: Path = BASELINES) -> str:
+    """The README the `readme_base` baseline holds, under the same check as `held_baseline` and
+    read in place."""
+    contents = _verified_baseline(README_BASELINE, root)
+    if "README.md" not in contents:
+        raise BaselineMissing(f"held baseline {README_BASELINE!r}: it lists no README.md")
+    return contents["README.md"].decode("utf-8")
 
 
 def child_env(home: Path) -> dict[str, str]:
@@ -244,3 +253,69 @@ def diff(expected: str, actual: str) -> str:
             n=0,
         )
     )
+
+
+# ── `runs` and `steps` output as it was before the coverage statement ──────────
+
+NO_COST_LINE = (
+    "This report carries no cost, because ka-telemetry never computes a cost from tokens."
+)
+# The coverage members `runs --json` carries on every input. Before the statement it carried
+# `unreadable_reasons`, `unreadable_directories` and `unreadable_lines` only when something was
+# left out, so those three are taken out when empty or zero, and the four the statement adds are
+# taken out whatever they hold.
+_RUNS_ADDED_MEMBER_LINE = re.compile(
+    r'^    "(?:files_read|records_read|listing_file)": .*\n'
+    r'|^    "(?:unreadable_reasons|unreadable_directories)": \[\],?\n'
+    r'|^    "unreadable_lines": 0,?\n'
+    r'|^    "files_not_read": \[(?:\]|\n(?:      .*\n)+    \]),?\n',
+    re.MULTILINE,
+)
+_NOTE_LINE = re.compile(rf"^(?:{re.escape(NO_COST_LINE)}|Run `ka-telemetry agents .*)$")
+
+
+def without_runs_statement(text: str) -> str:
+    """`runs` output with the coverage statement taken out and nothing else changed: the text
+    form's lines under the last note line, or the JSON form's coverage members that were not
+    there before, with the comma the last of them put on the line before it."""
+    if text.startswith("{"):
+        removed = _RUNS_ADDED_MEMBER_LINE.sub("", text)
+        return re.sub(r',(\n  \},\n  "rows")', r"\1", removed)
+    return _without_statement_lines(text)
+
+
+def _without_statement_lines(text: str) -> str:
+    """`text` up to and including its last note line (the no-cost line or a pointer line)."""
+    lines = text.splitlines(keepends=True)
+    notes = [n for n, line in enumerate(lines) if _NOTE_LINE.match(line.rstrip("\n"))]
+    return "".join(lines[: notes[-1] + 1]) if notes else text
+
+
+_STEPS_UNREADABLE_COUNTS = (
+    "unreadable_lines",
+    "unreadable_journal_lines",
+    "unreadable_meta_files",
+    "unreadable_agent_transcripts",
+    "unreadable_journal_files",
+)
+
+
+def without_steps_statement(text: str) -> str:
+    """`steps` output with the coverage statement taken out and nothing else changed: the text
+    form's lines under the last note line, or the JSON form's members that were not there before.
+    Before the statement a run's unreadable counts were there only when above zero and the top
+    level carried `unreadable_directories` only when a place failed."""
+    if not text.startswith("{"):
+        return _without_statement_lines(text)
+    document = json.loads(text)
+    for run in document["runs"]:
+        counted = run["coverage"]
+        for member in ("files_read", "records_read", "files_not_read"):
+            del counted[member]
+        for member in _STEPS_UNREADABLE_COUNTS:
+            if counted[member] == 0:
+                del counted[member]
+    del document["coverage"]
+    if not document["unreadable_directories"]:
+        del document["unreadable_directories"]
+    return json.dumps(document, indent=2) + "\n"

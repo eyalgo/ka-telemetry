@@ -84,6 +84,9 @@ subagent_completed records were read, but none is in a session the rows show. Ru
 
 Totals check (claude_code.cost.usage vs summed cost_usd):
   session=6547733b-af89-40a8-a524-2df28af94cae  log_cost_usd=0.053772  metric_cost_usd=0.053772
+Files read: 2. Records read: 33. Unreadable lines: 1.
+ka-telemetry read logs.jsonl and metrics.jsonl to their end, so no file was left unread.
+The figures above leave out what this report could not read.
 ```
 
 Each row is one source of requests in that session: here the main conversation (`repl_main_thread`) and Claude Code's session-title requests (`generate_session_title`), each with its requests, models, cost and token classes. `--where session.id=…` keeps one session's rows; without it, the report shows every session in the directory. The sample holds one line ka-telemetry cannot read, and the report's first line counts it as skipped.
@@ -192,6 +195,14 @@ ka-telemetry is at 0.x, and until 1.0.0 anything may change. kensaiapp now runs 
 
 What each release does is in [`release_notes/`](release_notes/), one file per release.
 
-The totals check names every session that has no cost metric to check against, says it received none for it, and gives the causes it cannot tell apart without claiming one, which came in with commit `c83c77761`.
+The totals check names every session that has no cost metric to check against, says it received none for it, and gives the causes it cannot tell apart without claiming one.
 
-ka-telemetry does not yet state in every report what it read and what it could not read and why.
+The per-agent report and the totals check read the receiver's files a line at a time, so the memory they take stays bounded however large those files grow.
+
+The per-run and per-step reports read the receiver's files a line at a time to point each session at its cost, so the memory they take stays bounded however large those files grow.
+
+On the cost pointer in the per-run and per-step reports, this sentence makes no claim about a session any of whose costs is a value that is not a number, such as `NaN`, and promises neither that such a session's pointer is there nor that it is gone; for all other sessions, those reports keep a session's pointer where the per-agent report for that session shows its cost and give it none where that report leaves it out, and the promise that a session you did not ask about takes no other session's pointer away holds only where the per-agent report keeps the two apart.
+
+Every report states what it read and what it could not read and why.
+
+ka-telemetry does not show the status of its tests on `main` in this README, copy a slice of your files with their identifiers replaced for a bug report, name that copying in this README's warning about sharing the files, end each release's notes with what the release does not do yet, as that list stands at the release's commit, name why the how-to's measuring script stopped with a next step that fits the cause, or give a written protocol for recording a stranger's first try of this README yet.

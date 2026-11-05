@@ -8,6 +8,7 @@ directory is the one under that home and never the machine's.
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
 import socket
 import subprocess
@@ -22,15 +23,16 @@ from e2e.support import (
     Receiver,
     api_request_body,
     free_port,
-    needs_history,
-    neutral,
     run,
 )
 
 if TYPE_CHECKING:
     from conftest import InstalledProduct
 
-COPY_COMMIT = "91d580f"
+# What the test below holds `tests/parity` to is committed here, taken from the commit that data set
+# was copied from: a hash of each file it holds unchanged, and the two stored JSON outputs it allows
+# to gain lines. Both carry the neutral names, so the test reads no history.
+COPY_SOURCE = Path(__file__).resolve().parent / "copy_source"
 JOBS = ("runs", "steps", "context", "receive", "agents", "check")
 NETWORK_PROMISE = (
     "This tool sends no telemetry and makes no network call except the ones the job you asked "
@@ -82,9 +84,9 @@ def _git(*args: str) -> str:
 
 
 def _changed_lines(path: str) -> list[str]:
-    """The lines added (`+`) and removed (`-`) in `path` since COPY_COMMIT, that commit's bytes
-    first given their neutral names."""
-    before = neutral(_git("show", f"{COPY_COMMIT}:{path}") + "\n").splitlines()
+    """The lines added (`+`) and removed (`-`) in `path` since the commit its data set was copied
+    from, whose bytes are committed in `copy_source/`."""
+    before = (COPY_SOURCE / Path(path).name).read_text(encoding="utf-8").splitlines()
     after = (PRODUCT_ROOT / path).read_text().splitlines()
     return [
         line
@@ -395,7 +397,6 @@ def test_existing_transcript_commands_unchanged():
     stored JSON outputs stay inside the comparison. `tests/test_cli.py` is left out too: the
     transcript reports' own change (CP-436) retires its whole-object expectation of `context
     --json`, which now always carries `unreadable_lines`, so that one test is edited on purpose."""
-    needs_history()
     paths = (
         "tests/parity",
         ":(exclude)tests/parity/expected/runs.txt",
@@ -406,25 +407,60 @@ def test_existing_transcript_commands_unchanged():
 
     # Against the working tree, so an edit that is not committed yet is seen too. The data set's
     # neutral names are the one change allowed: each file of the commit, renamed, is here unchanged.
-    left_out = {path.removeprefix(":(exclude)") for path in paths[1:]}
+    recorded = json.loads((COPY_SOURCE / "manifest.json").read_text(encoding="utf-8"))
     held = _git("ls-files", "--", *paths).splitlines()
-    recorded = [
-        path
-        for path in _git("ls-tree", "-r", "--name-only", COPY_COMMIT, "--", paths[0]).splitlines()
-        if path not in left_out
-    ]
-    assert sorted(held) == sorted(neutral(path) for path in recorded)
-    for path in recorded:
-        assert (PRODUCT_ROOT / neutral(path)).read_bytes() == neutral(
-            _git("show", f"{COPY_COMMIT}:{path}") + "\n"
-        ).encode(), path
+    assert sorted(held) == sorted(recorded)
+    for path, digest in recorded.items():
+        assert hashlib.sha256((PRODUCT_ROOT / path).read_bytes()).hexdigest() == digest, path
     # The stored `steps --json` stays inside the comparison but for the one member the step span
     # adds (`steps says how long each step took`) and the one statement of what the time covers:
     # nothing is removed or changed, and every line added is one of those.
+    # `runs --json` also gains the coverage statement's members (CP-993); the one line it changes is
+    # the member before them, which gains a trailing comma and nothing else.
     added = _changed_lines("tests/parity/expected/runs.json")
-    assert len(added) == 1 and added[0].startswith('+  "span": ')
+    assert sum(line.startswith('+  "span": ') for line in added) == 1
+    assert [line for line in added if line.startswith("-")] == ['-    "dropped_no_session": 1']
+    assert all(
+        line.startswith(
+            (
+                '+  "span": ',
+                '+    "dropped_no_session": 1,',
+                '+    "unreadable_directories": ',
+                '+    "unreadable_lines": ',
+                '+    "files_read": ',
+                '+    "records_read": ',
+                '+    "files_not_read": ',
+                '+    "listing_file": ',
+                "-",
+            )
+        )
+        for line in added
+    )
+    # It also gains the coverage statement's members (CP-994): the five counts and the files in each
+    # run's `coverage`, and `unreadable_directories` and the whole report's `coverage` at the top.
+    # The only lines it changes are the ones before those members, which gain a trailing comma.
     changed = _changed_lines("tests/parity/expected/steps.json")
     assert changed and all(
-        line.startswith(('+          "span_seconds": ', '+  "span": ')) for line in changed
+        line.startswith(
+            (
+                '+          "span_seconds": ',
+                '+  "span": ',
+                '+        "files_with_no_journal_entry": 0,',
+                '+        "unreadable_',
+                '+        "files_read": ',
+                '+        "records_read": ',
+                '+        "files_not_read": ',
+                '+  ],',
+                '+  "unreadable_directories": ',
+                '+  "coverage": {',
+                '+    "',
+                '+  }',
+            )
+        )
+        or line in ('-        "files_with_no_journal_entry": 0', "-  ]")
+        for line in changed
     )
     assert sum(line.startswith('+  "span": ') for line in changed) == 1
+    assert [line for line in changed if line.startswith("-")] == [
+        '-        "files_with_no_journal_entry": 0', "-  ]",
+    ]

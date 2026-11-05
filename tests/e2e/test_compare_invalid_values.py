@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from e2e.test_stream_coverage import base_command_result
+
 from e2e.support import run
 
 if TYPE_CHECKING:
@@ -95,8 +97,8 @@ def _compared(installed: InstalledProduct, home: Path, stream: Path, *extra: str
     """The text report and the parsed JSON document of `agents --compare arm A B` on `stream`;
     both exit 0 with an empty stderr."""
     arguments = ("agents", "--dir", str(stream), *extra, "--compare", "arm", "A", "B")
-    text = run(installed, *arguments, home=home)
-    as_json = run(installed, *arguments, "--json", home=home)
+    text = base_command_result(run(installed, *arguments, home=home), cwd=home)
+    as_json = base_command_result(run(installed, *arguments, "--json", home=home), cwd=home)
     for result in (text, as_json):
         assert result.returncode == 0, result.stderr
         assert result.stderr == ""
@@ -217,7 +219,10 @@ def test_clean_side_prints_exactly_its_three_lines(
 def test_check_refuses_compare_as_today(installed: InstalledProduct, home: Path, tmp_path: Path):
     stream = _probe(tmp_path / "s")
 
-    result = run(installed, "check", "--dir", str(stream), "--compare", "arm", "A", "B", home=home)
+    result = base_command_result(
+        run(installed, "check", "--dir", str(stream), "--compare", "arm", "A", "B", home=home),
+        cwd=home
+    )
 
     assert result.returncode == 2
     assert result.stdout == ""
@@ -233,10 +238,10 @@ def test_agents_prefix_invalid_values_with_compare_is_refused_as_today(
 ):
     stream = _probe(tmp_path / "s")
 
-    result = run(
+    result = base_command_result(run(
         installed, "agents", "--dir", str(stream), "--prefix", "invalid_values",
         "--compare", "arm", "A", "B", home=home,
-    )
+    ), cwd=home)
 
     assert result.returncode == 2
     assert result.stdout == ""
@@ -271,8 +276,10 @@ def test_check_output_unchanged_for_a_stream_with_invalid_fields(
 ):
     stream = _probe(tmp_path / "s")
 
-    text = run(installed, "check", "--dir", str(stream), home=home)
-    as_json = run(installed, "check", "--dir", str(stream), "--json", home=home)
+    text = base_command_result(run(installed, "check", "--dir", str(stream), home=home), cwd=home)
+    as_json = base_command_result(
+        run(installed, "check", "--dir", str(stream), "--json", home=home), cwd=home
+    )
 
     assert text.returncode == as_json.returncode == 0
     assert text.stdout == (

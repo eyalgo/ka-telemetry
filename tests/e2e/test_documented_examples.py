@@ -20,6 +20,7 @@ import os
 import re
 import stat
 import subprocess
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -42,7 +43,6 @@ from e2e.documentation_examples import (
 )
 from e2e.support import (
     PRODUCT_ROOT,
-    README_BASE_COMMIT,
     BaselineMissing,
     Receiver,
     base_readme,
@@ -186,7 +186,7 @@ def test_each_child_runs_in_an_isolated_scratch_home(
 ) -> None:
     env = environment(installed, home)
     assert env["HOME"] == str(home)
-    assert Path(env["HOME"]) != Path.home()
+    assert Path(env["HOME"]) != Path.home()  # test-isolation: allowed — the home guard's own subject: it proves the child env does not name the real home
     # `steps` with no option looks under the home's own `.claude/projects`: with this home it
     # finds nothing, so the owner's workflow runs cannot appear in any documented output.
     done = subprocess.run(
@@ -771,27 +771,12 @@ def test_every_readme_section_outside_the_two_passages_is_identical_to_f2b7a6e()
     assert len(install) > len(prefix) + len(suffix), "the older-Python passage is still there"
 
 
-def test_preservation_baseline_missing_is_a_failure() -> None:
+def test_preservation_baseline_missing_is_a_failure(tmp_path: Path) -> None:
+    empty = tmp_path / "empty"
+    empty.mkdir()
     with pytest.raises(BaselineMissing):
-        base_readme("0" * 40)
-    assert base_readme(README_BASE_COMMIT).startswith("# ")
-
-
-def test_a_copy_with_no_history_skips_the_comparison_by_name(tmp_path: Path) -> None:
-    copy = tmp_path / "copy"
-    copy.mkdir()
-    git = [
-        "git", "-C", str(copy),
-        "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "core.hooksPath=/dev/null",
-    ]
-    subprocess.run([*git, "init", "--quiet"], check=True)
-    with pytest.raises(pytest.skip.Exception, match="no history"):
-        base_readme(repo=copy)
-    (copy / "README.md").write_text("# copy\n", encoding="utf-8")
-    subprocess.run([*git, "add", "--all"], check=True)
-    subprocess.run([*git, "commit", "--quiet", "--message", "copy"], check=True)
-    with pytest.raises(pytest.skip.Exception, match="no history"):
-        base_readme(repo=copy)
+        base_readme(root=empty)
+    assert base_readme().startswith("# ")
 
 
 def test_the_how_to_still_finds_the_command_with_command_v_in_the_pipx_command_directory(
@@ -1169,3 +1154,116 @@ def test_the_unmutated_documents_pass_the_checks_the_mutations_break(
     readme_text, how_to_text = read_documents()
     validate_set(readme_text, how_to_text)
     validate_invocations(parse_document(how_to_text, HOW_TO).invocations, vocabulary)
+
+
+# ── The per-agent paragraph names the lines the report prints when it leaves something out ──────
+
+PER_AGENT_OPENING = "The per-agent report has one row for each"
+LEFT_OUT_FRAGMENTS = (
+    "Session <id>'s requests are left out of this report",
+    "The total cost_usd of the rows is left out of this report",
+    "The <figures> figures of --compare side <side> are left out of this report",
+)
+LEFT_OUT_JSON_MEMBERS = ("left_out_sessions", "totals_not_added_up")
+HUGE = 1e308
+ANOTHER_PLACEHOLDER = re.compile(r"<[a-z]+>")
+
+
+def per_agent_paragraph() -> str:
+    """The one line of `docs/how-to.md` that starts the account of the per-agent report."""
+    (paragraph,) = [
+        item
+        for item in HOW_TO.read_text(encoding="utf-8").splitlines()
+        if item.startswith(PER_AGENT_OPENING)
+    ]
+    return paragraph
+
+
+def quoted_fragments(paragraph: str) -> list[str]:
+    return re.findall(r"`([^`]+)`", paragraph)
+
+
+def test_the_per_agent_paragraph_holds_the_three_left_out_fragments_and_the_two_json_member_names():  # noqa: E501
+    paragraph = per_agent_paragraph()
+    quoted = quoted_fragments(paragraph)
+    for fragment in LEFT_OUT_FRAGMENTS:
+        assert fragment in quoted, fragment
+    for member in LEFT_OUT_JSON_MEMBERS:
+        assert f"`{member}`" in paragraph, member
+
+
+def request_line(session: str, *, cost: float, model: object = "claude-a", agent: str = "x") -> str:
+    def attribute(key: str, value: dict) -> dict:
+        return {"key": key, "value": value}
+
+    cost_value = {"intValue": cost} if isinstance(cost, int) else {"doubleValue": cost}
+    attributes = [
+        attribute("event.name", {"stringValue": "api_request"}),
+        attribute("agent.name", {"stringValue": agent}),
+        attribute("session.id", {"stringValue": session}),
+        attribute("cost_usd", cost_value),
+        attribute(
+            "model", {"intValue": model} if isinstance(model, int) else {"stringValue": model}
+        ),
+    ]
+    scope = {"logRecords": [{"attributes": attributes}]}
+    export = {"resourceLogs": [{"resource": {"attributes": []}, "scopeLogs": [scope]}]}
+    return json.dumps({"body": export})
+
+
+# What each left-out form needs: the stream, the options, and the words that fill each
+# placeholder of the fragment the paragraph quotes for it.
+LEFT_OUT_CASES = {
+    "session left out for its figures": (
+        [request_line("B", cost=HUGE), request_line("B", cost=HUGE)],
+        (),
+        {"<id>": "B"},
+        LEFT_OUT_FRAGMENTS[0],
+    ),
+    "session left out for its models": (
+        [request_line("B", cost=0.5, model="claude-a"), request_line("B", cost=0.5, model=7)],
+        (),
+        {"<id>": "B"},
+        LEFT_OUT_FRAGMENTS[0],
+    ),
+    "total not added up": (
+        [request_line("A", cost=HUGE), request_line("B", cost=HUGE)],
+        (),
+        {},
+        LEFT_OUT_FRAGMENTS[1],
+    ),
+    "compare side left out": (
+        [
+            request_line("A", cost=HUGE, agent="x"),
+            request_line("B", cost=HUGE, agent="x"),
+            request_line("C", cost=0.5, agent="y"),
+        ],
+        ("--compare", "agent.name", "x", "y"),
+        {"<figures>": "cost_usd", "<side>": "x"},
+        LEFT_OUT_FRAGMENTS[2],
+    ),
+}
+
+
+@pytest.mark.parametrize("name", sorted(LEFT_OUT_CASES))
+def test_each_quoted_fragment_is_one_the_reports_print(name: str, tmp_path: Path) -> None:
+    lines, options, placeholders, fragment = LEFT_OUT_CASES[name]
+    assert fragment in quoted_fragments(per_agent_paragraph())
+    home = tmp_path / "home"
+    (home / "logs").mkdir(parents=True)
+    (home / "logs" / "logs.jsonl").write_text("".join(f"{item}\n" for item in lines))
+    done = subprocess.run(
+        [sys.executable, "-B", "-m", "ka_telemetry", "agents", "--dir", str(home / "logs"),
+         *options],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=home,
+        env={"HOME": str(home), "PYTHONPATH": str(PRODUCT_ROOT), "PATH": ""},
+    )
+    assert done.returncode == 0 and done.stderr == "", done
+    filled = fragment
+    for placeholder, value in placeholders.items():
+        filled = filled.replace(placeholder, value)
+    assert not ANOTHER_PLACEHOLDER.search(filled), filled
+    assert any(item.startswith(filled) for item in done.stdout.splitlines()), done.stdout

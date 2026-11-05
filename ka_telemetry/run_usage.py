@@ -61,11 +61,12 @@ import contextvars
 import dataclasses
 import errno
 import json
+import re
 import stat
 import subprocess
 import sys
 from collections.abc import Hashable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -277,6 +278,39 @@ class UnreadableLines:
     unreadable_files: int = 0
 
 
+@dataclass(frozen=True)
+class FileNotRead:
+    """One file a report tried to read and did not: `file` is its path as the report read it, and
+    `reason` why, in the words the report publishes."""
+
+    file: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class FileCoverage:
+    """What one reading's files came to: how many were read to their end, how many records those
+    held, and each file not read in the order the reading tried them. The empty value is the
+    reading that attempted nothing. Observational only: it is a different fact from `Coverage`,
+    which counts the population, and carries none of its figures."""
+
+    files_read: int = 0
+    records_read: int = 0
+    files_not_read: tuple[FileNotRead, ...] = ()
+
+
+@dataclass
+class RecordsRead:
+    """How many records one reading of a transcript accepted: every non-blank line that parses
+    as JSON and that the report can use or ignore without error, counted before a repeated
+    response id is skipped or another transcript owns the response. A rejected line is counted
+    only on `UnreadableLines`, so records read plus unreadable lines is the non-blank lines. As
+    with `UnreadableLines`, one counter belongs to one reading and is complete only once the
+    iterator it was handed to is exhausted."""
+
+    count: int = 0
+
+
 class ResponseScope:
     """The response ids one report has met, across every transcript it reads. One report makes
     one, hands it to `usage_records` for each transcript in the order the report prints its rows,
@@ -318,6 +352,7 @@ def usage_records(
     files: Files,
     *,
     unreadable_lines: UnreadableLines | None = None,
+    records_read: RecordsRead | None = None,
     response_scope: ResponseScope | None = None,
     row_key: Hashable | None = None,
 ) -> Iterator[_UsageRecord]:
@@ -344,6 +379,11 @@ def usage_records(
     adds nothing, reserves no response id and is counted whether or not its id was seen, and the
     count is of input lines, so repeated response ids leave it as it is.
 
+    Given a `records_read` counter, each line that is not rejected is counted on it during this
+    same read, before a repeated id is skipped or another transcript's claim is looked at: an
+    ordinary record that carries no usage, a repeat of a response id and a response with no id
+    are each a record. Blank lines and rejected lines are not.
+
     Given a `response_scope`, a response whose id another transcript of the same report was the
     first to claim is skipped as well, and one claimed here is kept for `row_key`. Without one,
     nothing is remembered between calls.
@@ -365,11 +405,13 @@ def usage_records(
                 unreadable_lines.count += 1
             continue
         contribution = _contribution(record)
-        if contribution is None:
-            continue
         if contribution is _UNREADABLE:
             if unreadable_lines is not None:
                 unreadable_lines.count += 1
+            continue
+        if records_read is not None:
+            records_read.count += 1
+        if contribution is None:
             continue
         usage, model, response_id, timestamp = contribution
         if response_id is not None:
@@ -653,6 +695,10 @@ class Ledger:
     coverage: Coverage
     unreadable_reasons: tuple[UnreadableRunReason, ...] = ()
     unreadable_directories: tuple[DirectoryFailure, ...] = ()
+    # What the files of the reading came to. A reader-made ledger fills it from its own reads; a
+    # hand-built one reports what its caller gave, and nothing here reads a file to rebuild it.
+    # Observation only: it leaves two otherwise equal ledgers equal.
+    file_coverage: FileCoverage = field(default=FileCoverage(), kw_only=True, compare=False)
 
 
 def ledger(
@@ -679,6 +725,9 @@ def ledger(
     unreadable_ids: list[str] = []
     reasons: list[UnreadableRunReason] = []
     unreadable_line_total = 0
+    files_read = 0
+    records_read_total = 0
+    files_not_read: list[FileNotRead] = []
     scope = ResponseScope()
     runs = list(runs)
     if listed is None:
@@ -695,12 +744,15 @@ def ledger(
             )
             continue
         counter = UnreadableLines()
-        with _observing_reads() as observed:
+        records_read = RecordsRead()
+        chosen = min(matches)
+        with observe_transcript_reads() as observed:
             records = list(
                 usage_records(
-                    min(matches),
+                    chosen,
                     files,
                     unreadable_lines=counter,
+                    records_read=records_read,
                     response_scope=scope,
                     row_key=position,
                 )
@@ -708,7 +760,10 @@ def ledger(
         if counter.unreadable_files:
             unreadable_ids.append(run.session_id)
             reasons.append(_read_failure_reason(observed))
+            files_not_read.append(file_not_read(chosen, observed))
             continue
+        files_read += 1
+        records_read_total += records_read.count
         unreadable_line_total += counter.count
         rows.append(
             LedgerRow(
@@ -742,7 +797,22 @@ def ledger(
         ),
         unreadable_reasons=tuple(reasons),
         unreadable_directories=directory_failures(search.failed_places, projects_root),
+        file_coverage=FileCoverage(
+            files_read=files_read,
+            records_read=records_read_total,
+            files_not_read=tuple(files_not_read),
+        ),
     )
+
+
+def file_not_read(path: Path, observed: Sequence[TranscriptRead]) -> FileNotRead:
+    """The transcript at `path`, whose one read failed, with why: the system's reason, or the
+    statement that nothing was there. A port that reported no outcome gave no reason to name, and
+    the reason is then empty rather than invented."""
+    outcome = observed[-1] if observed else None
+    if outcome is not None and outcome.missing:
+        return FileNotRead(str(path), transcript_notes.NOTHING_THERE_REASON)
+    return FileNotRead(str(path), (outcome.reason if outcome else None) or "")
 
 
 def _search_transcripts(
@@ -786,6 +856,11 @@ def read_runs(agents_json_text: str, session_ids: Iterable[str], reader: Reader)
 
 # ── Task 7 — the two renderings, and neither one totals ────────────
 
+
+# The coverage statement's `runs` lines: `change_text.md`'s, verbatim. The lines both reports share
+# are `transcript_notes`'s.
+LISTING_LINE = "The list of background runs was read from {listing}."
+FIGURES_LINE = "Transcripts read: {files}. Records read: {records}. Unreadable lines: {lines}."
 
 # The words both reports print when a response was found in more than one transcript: one whole
 # string for one and one for more, so no `s` is added at runtime. They are `change_text.md`'s,
@@ -850,12 +925,58 @@ def _coverage_line(coverage: Coverage, reasons: tuple[UnreadableRunReason, ...] 
     return line
 
 
-def render(ledger: Ledger, *, matched_sessions: Iterable[str] = ()) -> str:
+def coverage_statement(
+    ledger: Ledger,
+    *,
+    listing_file: str | None = None,
+    pointer_read: transcript_notes.PointerReading | None = None,
+) -> list[str]:
+    """The lines this report ends with to state its whole coverage, from the reading alone and
+    with no I/O: the listing it read (when one was given, as it was given), the figures, each file
+    not read in the order tried, whether everything was read, and the stream a pointer lookup
+    read, with its state. The listing and the stream enter neither the figures nor the verdict."""
+    counted, files = ledger.coverage, ledger.file_coverage
+    lines = []
+    if listing_file is not None:
+        lines.append(LISTING_LINE.format(listing=listing_file))
+    lines.append(
+        FIGURES_LINE.format(
+            files=files.files_read, records=files.records_read, lines=counted.unreadable_lines
+        )
+    )
+    lines.extend(transcript_notes.not_read_line(f.file, f.reason) for f in files.files_not_read)
+    everything_was_read = not (
+        files.files_not_read
+        or counted.unreadable_lines
+        or counted.unreadable
+        or ledger.unreadable_directories
+    )
+    lines.append(transcript_notes.read_verdict_line(everything_was_read))
+    if pointer_read is not None and pointer_read.stream_read is not None:
+        lines.append(transcript_notes.stream_line(pointer_read.stream_read))
+    return lines
+
+
+def render(
+    ledger: Ledger,
+    *,
+    matched_sessions: Iterable[str] = (),
+    listing_file: str | None = None,
+    pointer_read: transcript_notes.PointerReading | None = None,
+) -> str:
     """The human summary. Every number here is one of the five classes or a plain count — never
     their sum, so a rendered figure is always traceable back to one thing that was actually
-    metered. It ends with the no-cost line, and under it a pointer for each of
-    `matched_sessions`: the sessions this report shows that the telemetry stream holds rows for.
-    """
+    metered. It ends with the no-cost line, under it a pointer for each of `matched_sessions`:
+    the sessions this report shows that the telemetry stream holds rows for, and under those
+    the coverage statement (`coverage_statement`)."""
+    statement = "\n".join(
+        coverage_statement(ledger, listing_file=listing_file, pointer_read=pointer_read)
+    )
+    return _body(ledger, matched_sessions) + statement + "\n"
+
+
+def _body(ledger: Ledger, matched_sessions: Iterable[str]) -> str:
+    """Everything `render` prints before the coverage statement, ending with the note block."""
     lines = [
         POPULATION_NOTE,
         transcript_notes.SPAN_LINE,
@@ -896,32 +1017,61 @@ def printable(text: str) -> str:
     return text.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
-def _reasons_member(ledger: Ledger) -> dict[str, list[str]]:
-    """The `unreadable_reasons` member of the JSON coverage object: present only when there is an
-    unreadable id and the ledger holds a reason for each, in the ids' order."""
+def _reasons_member(ledger: Ledger) -> list[str]:
+    """The `unreadable_reasons` member of the JSON coverage object: a reason for each unreadable
+    id in the ids' order, and empty when there is none or the ledger holds no reason for each."""
     ids, reasons = ledger.coverage.unreadable_ids, ledger.unreadable_reasons
     if not ids or len(reasons) != len(ids):
-        return {}
-    return {"unreadable_reasons": [reason_words(reason) for reason in reasons]}
+        return []
+    return [reason_words(reason) for reason in reasons]
 
 
-def render_json(ledger: Ledger) -> str:
+def files_not_read_members(entries: Iterable[FileNotRead]) -> list[dict[str, str]]:
+    """The `files_not_read` member of a JSON coverage object, one `{"file", "reason"}` object per
+    file in the order given. `flow_usage` writes the same member."""
+    return [{"file": entry.file, "reason": entry.reason} for entry in entries]
+
+
+def _coverage_member(ledger: Ledger, listing_file: str | None) -> dict[str, object]:
+    """The JSON coverage object, every member present on every input. The members present before
+    the coverage statement keep their order; `responses_in_more_than_one_transcript`, which counts
+    something kept and not something left out, stays absent at zero; the members that state the
+    files come last."""
+    counted, files = ledger.coverage, ledger.file_coverage
+    member: dict[str, object] = {
+        "read": counted.read,
+        "unreadable": counted.unreadable,
+        "total": counted.total,
+        "unreadable_ids": list(counted.unreadable_ids),
+        "unreadable_reasons": _reasons_member(ledger),
+        "dropped_no_session": counted.dropped_no_session,
+        "listed": counted.listed,
+        "named": counted.named,
+        "unreadable_directories": [
+            directory_failure_json(failure) for failure in ledger.unreadable_directories
+        ],
+        "unreadable_lines": counted.unreadable_lines,
+    }
+    if counted.responses_in_more_than_one_transcript > 0:
+        member["responses_in_more_than_one_transcript"] = (
+            counted.responses_in_more_than_one_transcript
+        )
+    member["files_read"] = files.files_read
+    member["records_read"] = files.records_read
+    member["files_not_read"] = files_not_read_members(files.files_not_read)
+    member["listing_file"] = listing_file
+    return member
+
+
+def render_json(ledger: Ledger, *, listing_file: str | None = None) -> str:
     """The machine rows — same population sentence and coverage as `render`, one object per
     readable run, and the same never-summed five classes (`thinking` stays `null`, not `0`,
-    when nothing this model produced carried it)."""
+    when nothing this model produced carried it). `listing_file` is the saved listing the report
+    read, as it was given, or `None`."""
     payload = {
         "population": POPULATION_NOTE,
         "span": transcript_notes.SPAN_LINE,
-        "coverage": {
-            "read": ledger.coverage.read,
-            "unreadable": ledger.coverage.unreadable,
-            "total": ledger.coverage.total,
-            "unreadable_ids": list(ledger.coverage.unreadable_ids),
-            **_reasons_member(ledger),
-            "dropped_no_session": ledger.coverage.dropped_no_session,
-            "listed": ledger.coverage.listed,
-            "named": ledger.coverage.named,
-        },
+        "coverage": _coverage_member(ledger, listing_file),
         "rows": [
             {
                 "session_id": row.session_id,
@@ -945,17 +1095,6 @@ def render_json(ledger: Ledger) -> str:
             for row in ledger.rows
         ],
     }
-    coverage = payload["coverage"]
-    if ledger.unreadable_directories:
-        coverage["unreadable_directories"] = [
-            directory_failure_json(failure) for failure in ledger.unreadable_directories
-        ]
-    if ledger.coverage.unreadable_lines > 0:
-        coverage["unreadable_lines"] = ledger.coverage.unreadable_lines
-    if ledger.coverage.responses_in_more_than_one_transcript > 0:
-        coverage["responses_in_more_than_one_transcript"] = (
-            ledger.coverage.responses_in_more_than_one_transcript
-        )
     return json.dumps(payload, indent=2)
 
 
@@ -971,13 +1110,21 @@ class TranscriptRead:
     read — an empty tuple for an empty file — and is `None` when the read did not complete, so a
     failed read never exposes part of a file. `missing` tells the two ways a read does not
     complete apart: `True` when nothing is at the path, `False` when something is there and
-    could not be opened."""
+    could not be opened. `reason` is the system's message for a read that failed with something at
+    the path, and `None` for a completed read and for a path with nothing at it; it is observation
+    only and leaves two otherwise equal outcomes equal."""
 
     lines: tuple[str, ...] | None
     missing: bool
+    reason: str | None = field(default=None, kw_only=True, compare=False)
 
 
 _ABSENCE_ERRORS = (FileNotFoundError, NotADirectoryError)
+
+def os_reason(error: OSError) -> str:
+    """The operating system's own message for `error`, each line break (`\r\n`, `\r` or `\n`)
+    folded into a single space and nothing else changed."""
+    return re.sub(r"\r\n|\r|\n", " ", error.strerror or str(error))
 
 
 @dataclass(frozen=True)
@@ -1007,7 +1154,9 @@ def observe_read(outcome: TranscriptRead) -> None:
 
 
 @contextlib.contextmanager
-def _observing_reads() -> Iterator[list[TranscriptRead]]:
+def observe_transcript_reads() -> Iterator[list[TranscriptRead]]:
+    """Collect, in the order they happen, how each transcript read inside the `with` ended. The
+    outer observer, if any, is restored on exit and sees none of these reads."""
     observed: list[TranscriptRead] = []
     token = _read_observation.set(observed)
     try:
@@ -1076,8 +1225,8 @@ class Files:
             text = path.read_text(encoding="utf-8", errors="replace")
         except _ABSENCE_ERRORS:
             return TranscriptRead(lines=None, missing=True)
-        except OSError:
-            return TranscriptRead(lines=None, missing=False)
+        except OSError as error:
+            return TranscriptRead(lines=None, missing=False, reason=os_reason(error))
         return TranscriptRead(lines=tuple(text.splitlines()), missing=False)
 
     def _search_transcripts(
@@ -1211,14 +1360,21 @@ class Reader:
     notes_reader: stream_usage.Reader | None = None
 
 
+def report_pointer_reading(ledger: Ledger, reader: Reader) -> transcript_notes.PointerReading:
+    """The sessions this report prints a row for that the telemetry stream holds agent rows for,
+    in row order, together with what the one attempt to read the stream came to. A reader with no
+    `notes_reader` reads no stream at all: no matches and no observation."""
+    if reader.notes_reader is None:
+        return transcript_notes.PointerReading()
+    return transcript_notes.read_pointer_report(
+        (row.session_id for row in ledger.rows), reader.notes_reader
+    )
+
+
 def report_matches(ledger: Ledger, reader: Reader) -> tuple[str, ...]:
     """The sessions this report prints a row for that the telemetry stream holds agent rows for,
     in row order — `()` for a reader with no `notes_reader`, which reads no stream at all."""
-    if reader.notes_reader is None:
-        return ()
-    return transcript_notes.matched_sessions(
-        (row.session_id for row in ledger.rows), reader.notes_reader
-    )
+    return report_pointer_reading(ledger, reader).matched_sessions
 
 
 def build_reader(projects_root: Path | None = None) -> Reader:
@@ -1297,7 +1453,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     if args.json:
-        print(render_json(led))
+        print(render_json(led, listing_file=args.agents_json))
     else:
-        print(printable(render(led, matched_sessions=report_matches(led, reader))), end="")
+        pointer = report_pointer_reading(led, reader)
+        text = render(
+            led,
+            matched_sessions=pointer.matched_sessions,
+            listing_file=args.agents_json,
+            pointer_read=pointer,
+        )
+        print(printable(text), end="")
     return 0

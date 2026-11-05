@@ -17,6 +17,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from e2e.test_stream_coverage import base_command_result
+
 from e2e.support import PRODUCT_ROOT, run
 
 if TYPE_CHECKING:
@@ -104,7 +106,9 @@ def home(tmp_path: Path) -> Path:
 
 
 def _agents(installed: InstalledProduct, home: Path, stream: Path, *arguments: str):
-    return run(installed, "agents", "--dir", str(stream), *arguments, home=home)
+    return base_command_result(
+        run(installed, "agents", "--dir", str(stream), *arguments, home=home), cwd=home
+    )
 
 
 def _both(installed: InstalledProduct, home: Path, stream: Path):
@@ -1026,8 +1030,13 @@ def test_invalid_metric_and_completed_agent_values_still_read_as_zero_with_no_co
 def test_check_output_is_unchanged_in_text_and_json(
     installed: InstalledProduct, home: Path, unchanged_sections_stream: Path
 ):
-    text = run(installed, "check", "--dir", str(unchanged_sections_stream), home=home)
-    as_json = run(installed, "check", "--dir", str(unchanged_sections_stream), "--json", home=home)
+    text = base_command_result(
+        run(installed, "check", "--dir", str(unchanged_sections_stream), home=home), cwd=home
+    )
+    as_json = base_command_result(
+        run(installed, "check", "--dir", str(unchanged_sections_stream), "--json", home=home),
+        cwd=home
+    )
 
     assert text.returncode == 0 and as_json.returncode == 0
     # The stored output gains the two marks and the two members, and no byte more.
@@ -1329,8 +1338,12 @@ def test_check_and_prefix_and_empty_section_are_unchanged(
     probe = _agent_probe(tmp_path / "probe")
     empty = _stream(tmp_path / "empty", [_request()])
 
-    check_text = run(installed, "check", "--dir", str(probe), home=home)
-    check_json = run(installed, "check", "--dir", str(probe), "--json", home=home)
+    check_text = base_command_result(
+        run(installed, "check", "--dir", str(probe), home=home), cwd=home
+    )
+    check_json = base_command_result(
+        run(installed, "check", "--dir", str(probe), "--json", home=home), cwd=home
+    )
     refused = _agents(installed, home, probe, "--prefix", "invalid_values")
     nothing = _agents(installed, home, empty)
 
@@ -1350,10 +1363,13 @@ def test_stream_parity_reference_output_is_byte_identical(installed: InstalledPr
     """CP-661: `agents --dir tests/stream_parity`, text and `--json`, run from the product's top
     directory, print the bytes they printed at ab60557 — the spec's recorded sha1 of each — and
     show no count in the Agent-tool agents section."""
-    text = run(installed, "agents", "--dir", "tests/stream_parity", home=home, cwd=PRODUCT_ROOT)
-    as_json = run(
-        installed, "agents", "--dir", "tests/stream_parity", "--json", home=home, cwd=PRODUCT_ROOT
+    text = base_command_result(
+        run(installed, "agents", "--dir", "tests/stream_parity", home=home, cwd=PRODUCT_ROOT),
+        cwd=PRODUCT_ROOT
     )
+    as_json = base_command_result(run(
+        installed, "agents", "--dir", "tests/stream_parity", "--json", home=home, cwd=PRODUCT_ROOT
+    ), cwd=PRODUCT_ROOT)
 
     for result in (text, as_json):
         assert result.returncode == 0 and result.stderr == ""

@@ -60,7 +60,7 @@ If it finds no published address, it prints a line that starts `(no published te
 
 ## Read the reports
 
-On your own data, `agents` and `check` read the whole of the receiver's two files every time they run, and print nothing until they have read them. The files only grow, so a report reads more each time. On one machine, one run of `tools/measure_stream_cost.py` measured both reports on stream data it generated, a `logs.jsonl` and a `metrics.jsonl` like the receiver's two files, at three sizes of the two files together, and printed each report's peak memory in MB, where 1 MB is 1,000,000 bytes, and its time from start to finish in seconds (s). At 100 MB, `agents` peaked at 474.5 MB and took 1.8 s, and `check` peaked at 475.0 MB and took 1.8 s. At 300 MB, `agents` peaked at 1309.9 MB and took 5.7 s, and `check` peaked at 1361.7 MB and took 5.7 s. At 1 GB, `agents` peaked at 3415.0 MB and took 20.4 s, and `check` peaked at 3366.4 MB and took 21.6 s. These figures are the cost of reading the whole of both files, as the reports do, and are not a target or a limit; on another machine they differ. To measure your own machine, run `python3 tools/measure_stream_cost.py` from the top directory of a copy of this repository. It needs macOS or Linux and Python 3.11 or later, and no installed ka-telemetry; it writes its stream data, at least 1 GB at the largest size, in a temporary directory outside the copy, and removes it when it finishes, fails or is stopped with Ctrl-C. `--where` narrows what a report prints, not what it reads. To keep reports quick, remove old records as [Remove old records](#remove-old-records) shows.
+On your own data, `agents` and `check` read the receiver's two files a line at a time every time they run, and print nothing until they have read them, so the memory a report needs does not grow with the files, while its time does. The files only grow, so a report takes longer each time. On one machine, one run of `tools/measure_stream_cost.py` measured both reports on stream data it generated, a `logs.jsonl` and a `metrics.jsonl` like the receiver's two files, at three sizes of the two files together, and printed each report's peak memory in MB, where 1 MB is 1,000,000 bytes, and its time from start to finish in seconds (s). It printed these six lines: `agents on 100 MB of stream data: peak memory 43.6 MB, time 1.3 s`; `check on 100 MB of stream data: peak memory 42.6 MB, time 1.3 s`; `agents on 300 MB of stream data: peak memory 42.5 MB, time 3.7 s`; `check on 300 MB of stream data: peak memory 43.7 MB, time 3.7 s`; `agents on 1 GB of stream data: peak memory 43.6 MB, time 12.3 s`; `check on 1 GB of stream data: peak memory 43.6 MB, time 12.2 s`. These figures are not a target or a limit; on another machine they differ. To measure your own machine, run `python3 tools/measure_stream_cost.py` from the top directory of a copy of this repository. It needs macOS or Linux and Python 3.11 or later, and no installed ka-telemetry; it writes its stream data, at least 1 GB at the largest size, in a temporary directory outside the copy, and removes it when it finishes, fails or is stopped with Ctrl-C. `--where` narrows what a report prints, not what it reads. To keep reports quick, remove old records as [Remove old records](#remove-old-records) shows.
 
 Each of the four main reports is shown below on sample data kept in this repository's `tests` directory, with everything it prints. Run these examples from the top directory of a copy of this repository, the directory that holds the README. After each one comes where the report reads by default, so you can run it on your own data.
 
@@ -121,9 +121,12 @@ Totals check (claude_code.cost.usage vs summed cost_usd):
   session=ddb179fa-fcdf-40fc-8fd0-8ca1bbc0f9d6  log_cost_usd=0.081015  metric_cost_usd=0.081015
   session=e0fc17f8-99f6-4206-a895-fcde68af74da  log_cost_usd=0.047483  metric_cost_usd=0.047483
   session=ee5d2a51-f34e-42e0-b38b-fa8dd8c5b593  log_cost_usd=0.950151  metric_cost_usd=0.727485  MISMATCH >1% — possible causes, which ka-telemetry cannot tell apart: the session may still be running, or may have ended before Claude Code exported all of it, so one of its two totals may not have caught up with the other; the receiver (ka-telemetry receive) may not have been running for part of the session, so some of what Claude Code sent may never have arrived; Claude Code's request costs and its cost metric may really disagree
+Files read: 2. Records read: 33. Unreadable lines: 1.
+ka-telemetry read logs.jsonl and metrics.jsonl to their end, so no file was left unread.
+The figures above leave out what this report could not read.
 ```
 
-The per-agent report has one row for each session, workflow run, query source and agent, highest cost first, with its requests, its models, its cost and four token classes, which are never added together. Under the rows come the total, the Agent-tool agents Claude Code reported as completed, and the totals check for the sessions the rows show. Every cost in it is the one Claude Code reported.
+The per-agent report has one row for each session, workflow run, query source and agent, highest cost first, with its requests, its models, its cost and four token classes, which are never added together. Under the rows come the total, the Agent-tool agents Claude Code reported as completed, and the totals check for the sessions the rows show. Every cost in it is the one Claude Code reported. When ka-telemetry cannot add up the costs or other figures of a session's requests, or cannot compare that session's models because some are text and some are not, it leaves the session out and says so on a line above the rows that begins `Session <id>'s requests are left out of this report`. When it cannot add up the rows' costs, it leaves the total out and says so on a line that begins `The total cost_usd of the rows is left out of this report`. When it cannot add up some figures of one side of the `--compare` block described below, it leaves those figures out and says so on a line that begins `The <figures> figures of --compare side <side> are left out of this report`. Each of these lines goes on to say what ka-telemetry could not add up or compare. With `--json`, the sessions left out are in a `left_out_sessions` member, and the total and the `--compare` figures left out are in a `totals_not_added_up` member.
 
 A figure followed by `(invalid: n)` leaves out n values that the row's requests carried for it and that were not a number, such as `true` or `"abc"`, so it is the sum of the values that were numbers rather than of all of them; a request that carried no value for that figure at all is not counted. The `Total cost_usd` line counts the costs left out across all the rows in the same way. With `--json`, each row that left a value out carries its counts in an `invalid_values` member, named by the keys of the figures they touch, and the total's count sits in an `invalid_values` member after `total_cost_usd`.
 
@@ -151,6 +154,9 @@ Totals check (claude_code.cost.usage vs summed cost_usd):
   session=e0fc17f8-99f6-4206-a895-fcde68af74da  log_cost_usd=0.047483  metric_cost_usd=0.047483
   session=ee5d2a51-f34e-42e0-b38b-fa8dd8c5b593  log_cost_usd=0.950151  metric_cost_usd=0.727485  MISMATCH >1% — possible causes, which ka-telemetry cannot tell apart: the session may still be running, or may have ended before Claude Code exported all of it, so one of its two totals may not have caught up with the other; the receiver (ka-telemetry receive) may not have been running for part of the session, so some of what Claude Code sent may never have arrived; Claude Code's request costs and its cost metric may really disagree
 Every cost here is an estimate: Claude Code's own, in US dollars as Claude Code reported it, or a total, mean or difference of those estimates. None is a bill.
+Files read: 2. Records read: 33. Unreadable lines: 1.
+ka-telemetry read logs.jsonl and metrics.jsonl to their end, so no file was left unread.
+The figures above leave out what this report could not read.
 ```
 
 The totals check sets two figures side by side for each session: the cost Claude Code reported with each request, added up, and Claude Code's own cost metric for the session. A session whose two figures differ by more than 1% is marked `MISMATCH >1%`, and a session with no cost metric is marked `no metric export`. Each mark lists the causes ka-telemetry cannot tell apart, and neither is an error: the command exits 0.
@@ -183,6 +189,10 @@ a839285c-263f-40a6-8801-71f49d00cc68  listed-and-named  cwd=/work/example  state
   started=2026-10-06T09:00:00.000Z  span=n/a
   no usage records
 This report carries no cost, because ka-telemetry never computes a cost from tokens.
+The list of background runs was read from tests/parity/agents.json.
+Transcripts read: 3. Records read: 15. Unreadable lines: 0.
+Everything the figures above come from was read, with no line unreadable.
+To point at the per-agent report for each session that sent telemetry, ka-telemetry looked for ~/.ka-telemetry/logs.jsonl, and nothing was there.
 ```
 
 The per-run report shows the tokens each background run used, read from its transcript, for each model the run used, with each token class shown apart. It shows no cost, because ka-telemetry never computes a cost from tokens. The `Coverage` line says how many runs it read and how many it could not. The sample list holds one entry with no session id, which the report counts as dropped.
@@ -232,6 +242,9 @@ wf_ec5e24de-808  session=174d0111-bfa9-4539-92d9-5560e0ab4c36  slug=-home-user-w
     span=270.837s
     claude-opus-5: input=44 output=285 thinking=0 cache_read=1347549 cache_write_1h=0 cache_write_5m=97922
 This report carries no cost, because ka-telemetry never computes a cost from tokens.
+Files read (journals, agent transcripts and meta files): 21. Records read: 415. Unreadable lines: 0 in agent transcripts and 0 in journals.
+Everything the figures above come from was read, with no line unreadable.
+To point at the per-agent report for each session that sent telemetry, ka-telemetry looked for ~/.ka-telemetry/logs.jsonl, and nothing was there.
 ```
 
 The per-step report shows, for each workflow run, the tokens each step used, read from the run's journal and its agents' transcripts. An agent whose journal entry names no step is grouped under its agent type and marked `[fallback]`. It shows no cost.

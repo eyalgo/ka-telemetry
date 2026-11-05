@@ -91,7 +91,9 @@ def committed_copy(base: Path) -> Path:
     ]
     subprocess.run([*git, "init", "--quiet"], check=True)
     subprocess.run([*git, "add", "--all"], check=True)
-    subprocess.run([*git, "commit", "--quiet", "--message", "copy"], check=True)
+    # Git's background maintenance would repack the copy's `.git` while a test snapshots it.
+    quiet = [*git, "-c", "maintenance.auto=false", "-c", "gc.auto=0"]
+    subprocess.run([*quiet, "commit", "--quiet", "--message", "copy"], check=True)
     return copy
 
 

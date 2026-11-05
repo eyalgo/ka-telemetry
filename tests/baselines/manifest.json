@@ -1,0 +1,158 @@
+{
+  "check_base": {
+    "commit": "8d895d5",
+    "path": "ka_telemetry/",
+    "files": {
+      "ka_telemetry/__init__.py": "bc4d511850d39e4b0bc0bbee15c4249da15936c2e0270b0f635b8ec5b1a47dd4",
+      "ka_telemetry/__main__.py": "950944e0d1429eca74ced31979b399914fca2a4fcd5997c24f5708a38705fd6c",
+      "ka_telemetry/_stream_read.py": "a816e57eb78fa00c393121051ea8204fb0181b4fe6d89112a8d455652b587b3d",
+      "ka_telemetry/cli.py": "b24139f8ba3fd5c9da977744ad93c51492eefda87215fb3c80c7bfc7c6fa62c3",
+      "ka_telemetry/context_gauge.py": "926e0b61c09a586d8c2c37d69efd0d1110494c67a08d5ba7d6eec6f1311388a2",
+      "ka_telemetry/flow_usage.py": "f33952fbceab7991b2fc8c1bd6ae35f576618a144dbb77a22fa80674881c2a40",
+      "ka_telemetry/receiver.py": "3aecc636bbebc989d8e5f6b624064a2f4fcd523b194f17a2ef6e9e093ede0add",
+      "ka_telemetry/run_usage.py": "1709b0fd615c66788c6b6e05b7c74bb3c1770c249d2f9c01b9735ff15e7ffe8e",
+      "ka_telemetry/stream_paths.py": "bb8f1e0b8e0cc05fadca6e0f1a29000201b45d0c22306e733f4f2703b759d2dd",
+      "ka_telemetry/stream_usage.py": "8cbe2074607b4cb1fd5952fed2d9d88d48a88a40ed25fabedc0f154c742f8a39",
+      "ka_telemetry/transcript_notes.py": "4e81752bd29548f1056a38338e6f619f9ca05909bf9ca3de694657daac483f78",
+      "ka_telemetry/turn_on.py": "73fd062f52b5d896805a5caa3a4c3fc5e1e819a4f67ca64cadbd448a3a4b5de8"
+    },
+    "departures": [
+      {
+        "file": "ka_telemetry/flow_usage.py",
+        "line": 1248,
+        "why": "a trailing test-isolation comment on a home lookup: the held base program runs only under the test's own HOME, and a comment executes nothing"
+      },
+      {
+        "file": "ka_telemetry/receiver.py",
+        "line": 218,
+        "why": "a trailing test-isolation comment on a home lookup: the held base program runs only under the test's own HOME, and a comment executes nothing"
+      },
+      {
+        "file": "ka_telemetry/receiver.py",
+        "line": 234,
+        "why": "a trailing test-isolation comment on a home lookup: the held base program runs only under the test's own HOME, and a comment executes nothing"
+      },
+      {
+        "file": "ka_telemetry/run_usage.py",
+        "line": 1228,
+        "why": "a trailing test-isolation comment on a home lookup: the held base program runs only under the test's own HOME, and a comment executes nothing"
+      },
+      {
+        "file": "ka_telemetry/stream_usage.py",
+        "line": 1116,
+        "why": "a trailing test-isolation comment on a home lookup: the held base program runs only under the test's own HOME, and a comment executes nothing"
+      },
+      {
+        "file": "ka_telemetry/turn_on.py",
+        "line": 811,
+        "why": "a trailing test-isolation comment on a home lookup: the held base program runs only under the test's own HOME, and a comment executes nothing"
+      }
+    ]
+  },
+  "steps_base": {
+    "commit": "8788845",
+    "path": "ka_telemetry/",
+    "files": {
+      "ka_telemetry/__init__.py": "bc4d511850d39e4b0bc0bbee15c4249da15936c2e0270b0f635b8ec5b1a47dd4",
+      "ka_telemetry/__main__.py": "950944e0d1429eca74ced31979b399914fca2a4fcd5997c24f5708a38705fd6c",
+      "ka_telemetry/cli.py": "b24139f8ba3fd5c9da977744ad93c51492eefda87215fb3c80c7bfc7c6fa62c3",
+      "ka_telemetry/context_gauge.py": "926e0b61c09a586d8c2c37d69efd0d1110494c67a08d5ba7d6eec6f1311388a2",
+      "ka_telemetry/flow_usage.py": "aa75d064e037733423b53e60d29f3a4cb9538292a8cb8d676d3c2578c9de400f",
+      "ka_telemetry/receiver.py": "38bc849c29700607014ada44d156f3dc8f43fb4834936e5c69ebdfc7e002be2f",
+      "ka_telemetry/run_usage.py": "114076b8f132161b47bcc0ad95981b0b27c455ab1f4ffaed4d2d841661698af1",
+      "ka_telemetry/stream_paths.py": "bb8f1e0b8e0cc05fadca6e0f1a29000201b45d0c22306e733f4f2703b759d2dd",
+      "ka_telemetry/stream_usage.py": "9764b44ed9c812666a5a520b7477c6740a607a08c875b5098a676333b150b525",
+      "ka_telemetry/transcript_notes.py": "8b17345800afabac27b7354ec0198bff91e31b35be52c2cf3f6a9e8c2747278d",
+      "ka_telemetry/turn_on.py": "b026d900ea1a959c0ef60817905efc604a548057d17b88723dd58575f9ef8774"
+    },
+    "departures": [
+      {
+        "file": "ka_telemetry/flow_usage.py",
+        "line": 1026,
+        "why": "a trailing test-isolation comment on a home lookup: the held base program runs only under the test's own HOME, and a comment executes nothing"
+      },
+      {
+        "file": "ka_telemetry/receiver.py",
+        "line": 208,
+        "why": "a trailing test-isolation comment on a home lookup: the held base program runs only under the test's own HOME, and a comment executes nothing"
+      },
+      {
+        "file": "ka_telemetry/receiver.py",
+        "line": 224,
+        "why": "a trailing test-isolation comment on a home lookup: the held base program runs only under the test's own HOME, and a comment executes nothing"
+      },
+      {
+        "file": "ka_telemetry/run_usage.py",
+        "line": 1124,
+        "why": "a trailing test-isolation comment on a home lookup: the held base program runs only under the test's own HOME, and a comment executes nothing"
+      },
+      {
+        "file": "ka_telemetry/stream_usage.py",
+        "line": 32,
+        "why": "a module-docstring pointer at a document the public cut leaves out, reworded to say so; no held program prints a docstring"
+      },
+      {
+        "file": "ka_telemetry/stream_usage.py",
+        "line": 873,
+        "why": "a trailing test-isolation comment on a home lookup: the held base program runs only under the test's own HOME, and a comment executes nothing"
+      },
+      {
+        "file": "ka_telemetry/turn_on.py",
+        "line": 802,
+        "why": "a trailing test-isolation comment on a home lookup: the held base program runs only under the test's own HOME, and a comment executes nothing"
+      }
+    ]
+  },
+  "copy_commit_reader": {
+    "commit": "e2e4643",
+    "path": "agent_usage.py",
+    "files": {
+      "agent_usage.py": "6f17ba3563a15afd61d5761151649450b4c7fd54d813980d7d5bd519a64a9e4c"
+    },
+    "departures": [
+      {
+        "file": "agent_usage.py",
+        "line": 602,
+        "why": "a trailing test-isolation comment on a home lookup: the held base program runs only under the test's own HOME, and a comment executes nothing"
+      }
+    ]
+  },
+  "copy_commit_receiver": {
+    "commit": "91d580f",
+    "path": "otel_receiver.py",
+    "files": {
+      "otel_receiver.py": "a8cc9a343ca0268d880581fbf507a4cb37c73e7d5a0f085de2e7464e8cc7b5cc"
+    },
+    "departures": [
+      {
+        "file": "otel_receiver.py",
+        "line": 134,
+        "why": "a trailing test-isolation comment on a home lookup: the held base program runs only under the test's own HOME, and a comment executes nothing"
+      },
+      {
+        "file": "otel_receiver.py",
+        "line": 146,
+        "why": "a trailing test-isolation comment on a home lookup: the held base program runs only under the test's own HOME, and a comment executes nothing"
+      }
+    ]
+  },
+  "readme_base": {
+    "commit": "f2b7a6e",
+    "path": "README.md",
+    "files": {
+      "README.md": "303501fd8ac5c5d2c79c5199df304cdcc12a31521e89ae4c0c6d93545e8f0644"
+    },
+    "departures": [
+      {
+        "file": "README.md",
+        "line": 5,
+        "why": "the sentence that points at a document the public cut leaves out, removed whole; the comparison already strips it"
+      },
+      {
+        "file": "README.md",
+        "line": 148,
+        "why": "the opening sentence that points at a document the public cut leaves out, removed; the comparison reads from the next sentence on"
+      }
+    ]
+  }
+}

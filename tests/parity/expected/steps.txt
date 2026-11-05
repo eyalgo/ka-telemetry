@@ -34,3 +34,6 @@ wf_ec5e24de-808  session=174d0111-bfa9-4539-92d9-5560e0ab4c36  slug=-home-user-w
     span=270.837s
     claude-opus-5: input=44 output=285 thinking=0 cache_read=1347549 cache_write_1h=0 cache_write_5m=97922
 This report carries no cost, because ka-telemetry never computes a cost from tokens.
+Files read (journals, agent transcripts and meta files): 21. Records read: 415. Unreadable lines: 0 in agent transcripts and 0 in journals.
+Everything the figures above come from was read, with no line unreadable.
+To point at the per-agent report for each session that sent telemetry, ka-telemetry looked for ~/.ka-telemetry/logs.jsonl, and nothing was there.

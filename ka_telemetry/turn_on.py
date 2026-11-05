@@ -137,24 +137,33 @@ class Files:
     def write_bytes(self, path: str, content: bytes) -> None:
         """Publishes `content` as the file's whole new content, or raises `OSError` and leaves
         the file as it was. The bytes are staged beside the resolved target (so a symlink keeps
-        pointing where it did) and replace it in one step; an existing file keeps its mode."""
+        pointing where it did) and replace it in one step. The staging file is private (`0600`) from
+        its first byte; the file left in place has the target's mode when it existed, else the
+        usual mode for a new file."""
         target = Path(path).resolve()
-        mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else None
-        if mode is not None and not os.access(target, os.W_OK):
+        existing_mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else None
+        if existing_mode is not None and not os.access(target, os.W_OK):
             # Replacing would succeed through the writable directory around a file that forbids
             # writing, and that bypasses the file's own protection.
             raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
         staging = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
-        descriptor = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+        descriptor = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
             with os.fdopen(descriptor, "wb") as staged:
                 staged.write(content)
-            if mode is not None:
-                os.chmod(staging, mode)
+            os.chmod(staging, existing_mode if existing_mode is not None else _new_file_mode())
             os.replace(staging, target)
         except BaseException:
             staging.unlink(missing_ok=True)
             raise
+
+
+def _new_file_mode() -> int:
+    """The mode a file created without a stated mode ends with: `0o666` less the umask. Python
+    before 3.13 has no read-only umask call, so it is read by setting it and restoring it."""
+    umask = os.umask(0)
+    os.umask(umask)
+    return 0o666 & ~umask
 
 
 class Processes:

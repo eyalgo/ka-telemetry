@@ -36,6 +36,8 @@ import re
 from pathlib import Path
 
 import pytest
+
+from e2e.test_stream_coverage import base_output, base_document
 from conftest import sealed_paths
 
 from ka_telemetry import stream_usage
@@ -938,8 +940,9 @@ class TestReadOutcome:
 
 
 class TestCompositionRoot:
-    def test_no_module_level_name_holds_the_expanded_default_directory(self):
-        default_dir = Path.home() / ".ka-telemetry"
+    def test_no_module_level_name_holds_the_expanded_default_directory(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HOME", str(tmp_path))
+        default_dir = Path.home() / ".ka-telemetry"  # test-isolation: allowed — HOME is a temporary folder here
         holders = [
             name
             for name, value in vars(stream_usage).items()
@@ -947,9 +950,10 @@ class TestCompositionRoot:
         ]
         assert holders == []
 
-    def test_build_reader_resolves_the_default_directory(self):
+    def test_build_reader_resolves_the_default_directory(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HOME", str(tmp_path))
         reader = stream_usage.build_reader()
-        assert reader.directory == Path.home() / ".ka-telemetry"
+        assert reader.directory == Path.home() / ".ka-telemetry"  # test-isolation: allowed — HOME is a temporary folder here
         assert isinstance(reader.files, stream_usage.Files)
 
     def test_build_reader_honors_an_explicit_directory(self, tmp_path):
@@ -1754,7 +1758,7 @@ class TestReportShapes:
     def test_report_text_and_json_shapes_and_ordering(self, tmp_path, capsys):
         self._written(tmp_path)
         stream_usage.main(["--dir", str(tmp_path), "--prefix", "team"])
-        text = capsys.readouterr().out
+        text = base_output(capsys.readouterr().out, tmp_path)
         assert text.splitlines()[:9] == [
             "3 agent row(s), 1 unreadable line(s) skipped.",
             "  session=s-c workflow_run_id=None query_source=None agent=None  requests=2  "
@@ -1771,7 +1775,7 @@ class TestReportShapes:
         ]
 
         stream_usage.main(["--dir", str(tmp_path), "--prefix", "team", "--json"])
-        payload = json.loads(capsys.readouterr().out)
+        payload = json.loads(base_output(capsys.readouterr().out, tmp_path))
         assert list(payload) == [
             "unreadable_metric_lines",
             "metrics_file",
@@ -1974,30 +1978,30 @@ class TestCostMarking:
     def test_check_text_ends_with_the_marking_only_when_it_shows_a_session(self, tmp_path, capsys):
         self._stream(tmp_path)
         stream_usage.check_main(["--dir", str(tmp_path)])
-        assert capsys.readouterr().out.splitlines()[-1] == _COST_MARKING
+        assert base_output(capsys.readouterr().out, tmp_path).splitlines()[-1] == _COST_MARKING
 
         empty = tmp_path / "empty"
         empty.mkdir()
         _write_stream(empty, [], [])
         stream_usage.check_main(["--dir", str(empty)])
-        assert "estimate" not in capsys.readouterr().out
+        assert "estimate" not in base_output(capsys.readouterr().out, empty)
 
         no_metrics = tmp_path / "no-metrics"
         no_metrics.mkdir()
         _write_stream(no_metrics, [_logs_line([{"event.name": "api_request", "session.id": "s"}])])
         stream_usage.check_main(["--dir", str(no_metrics)])
         # CP-358: an absent file no longer skips the check, so a shown session carries the marking.
-        assert capsys.readouterr().out.splitlines()[-1] == _COST_MARKING
+        assert base_output(capsys.readouterr().out, no_metrics).splitlines()[-1] == _COST_MARKING
         (no_metrics / "logs.jsonl").write_text("")
         stream_usage.check_main(["--dir", str(no_metrics)])
-        assert "estimate" not in capsys.readouterr().out
+        assert "estimate" not in base_output(capsys.readouterr().out, no_metrics)
 
     def test_json_member_is_appended_after_every_existing_member(self, tmp_path, capsys):
         self._stream(tmp_path)
         stream_usage.main(["--dir", str(tmp_path), "--json"])
-        plain = json.loads(capsys.readouterr().out)
+        plain = json.loads(base_output(capsys.readouterr().out, tmp_path))
         stream_usage.main(["--dir", str(tmp_path), "--json", "--compare", "session.id", "s", "t"])
-        compared = json.loads(capsys.readouterr().out)
+        compared = json.loads(base_output(capsys.readouterr().out, tmp_path))
         assert list(plain)[-2:] == ["metrics_check", "cost_estimate_note"]
         assert list(compared)[-2:] == ["compare", "cost_estimate_note"]
         assert plain["cost_estimate_note"] == compared["cost_estimate_note"] == _COST_MARKING
@@ -2024,9 +2028,9 @@ class TestNoMetricReason:
 
     def _blocks(self, directory: Path, capsys) -> tuple[list[str], list[str]]:
         stream_usage.main(["--dir", str(directory)])
-        agents = _totals_block(capsys.readouterr().out).splitlines()
+        agents = _totals_block(base_output(capsys.readouterr().out, directory)).splitlines()
         stream_usage.check_main(["--dir", str(directory)])
-        check = capsys.readouterr().out.splitlines()
+        check = base_output(capsys.readouterr().out, directory).splitlines()
         return agents, check
 
     def test_no_metric_session_line_keeps_prefix_and_names_three_causes(self):
@@ -2537,7 +2541,7 @@ class TestUnreadableMetricLinesThroughTheCommands:
         the count, and the cost marking member is there exactly as it was."""
         self._stream(tmp_path, [_NO_COST_EXPORT])
 
-        document = self._json(command, tmp_path, capsys)
+        document = base_document(self._json(command, tmp_path, capsys), tmp_path)
 
         assert document["unreadable_metric_lines"] == 0
         assert list(document)[-1] == "cost_estimate_note"
@@ -2571,8 +2575,8 @@ class TestUnreadableMetricLinesThroughTheCommands:
         """CP-330: an existing empty `logs.jsonl` is a report, with an empty check."""
         _write_stream(tmp_path, [], ["not json"])
 
-        agents = self._json(stream_usage.main, tmp_path, capsys)
-        check = self._json(stream_usage.check_main, tmp_path, capsys)
+        agents = base_document(self._json(stream_usage.main, tmp_path, capsys), tmp_path)
+        check = base_document(self._json(stream_usage.check_main, tmp_path, capsys), tmp_path)
 
         assert check == {
             "unreadable_metric_lines": 1,
@@ -2592,10 +2596,10 @@ class TestUnreadableMetricLinesThroughTheCommands:
         old_agents = stream_usage.render_json(*_renderer_args(report))
         old_check = stream_usage.render_checks_json(report.metrics_check)
 
-        agents = self._json(
+        agents = base_document(self._json(
             stream_usage.main, tmp_path, capsys, "--compare", "session.id", "s", "other"
-        )
-        check = self._json(stream_usage.check_main, tmp_path, capsys)
+        ), tmp_path)
+        check = base_document(self._json(stream_usage.check_main, tmp_path, capsys), tmp_path)
 
         assert agents.pop("unreadable_metric_lines") == 1
         assert check.pop("unreadable_metric_lines") == 1
@@ -2617,7 +2621,7 @@ class TestUnreadableMetricLinesThroughTheCommands:
 
         assert stream_usage.main(["--dir", str(tmp_path), *arguments]) == 0
 
-        printed = capsys.readouterr().out
+        printed = base_output(capsys.readouterr().out, tmp_path)
         assert printed == stream_usage.render(
             *_renderer_args(report), skipped_metric_lines=report.skipped_metric_lines
         )
@@ -2686,6 +2690,64 @@ def _undetermined_logs_document(directory: Path, reason: str) -> dict:
         "message": _undetermined_logs_statement(directory, reason),
         "reason": reason,
     }
+
+
+def _unread_entry(file_name: str, state: str, reason: str | None) -> dict:
+    return {"file": file_name, "state": state, "reason": reason}
+
+
+def _coverage_of_unread_logs_with_absent_metrics(state: str, reason: str) -> dict:
+    """The `coverage` member of a directory whose `logs.jsonl` cannot be read and whose
+    `metrics.jsonl` is not there (CP-965), written out from `change_spec.md`."""
+    return {
+        "files_read": 0,
+        "files_not_read": [
+            _unread_entry("logs.jsonl", state, reason),
+            _unread_entry("metrics.jsonl", "nothing_received", None),
+        ],
+        "unreadable_records": 0,
+    }
+
+
+def _coverage_line_of_unread_logs_with_absent_metrics(reason: str) -> str:
+    """The coverage line for that state, as `change_text.md` gives it."""
+    return (
+        f"Coverage: 0 of 2 files read. Not read: logs.jsonl ({reason}). "
+        "No metrics.jsonl was found. Unreadable lines: 0."
+    )
+
+
+def _coverage_of_two_unreadable_files(
+    logs_state: str, metrics_state: str, reason: str = "Permission denied"
+) -> dict:
+    return {
+        "files_read": 0,
+        "files_not_read": [
+            _unread_entry("logs.jsonl", logs_state, reason),
+            _unread_entry("metrics.jsonl", metrics_state, reason),
+        ],
+        "unreadable_records": 0,
+    }
+
+
+def _coverage_line_of_two_unreadable_files(reason: str = "Permission denied") -> str:
+    return (
+        f"Coverage: 0 of 2 files read. Not read: logs.jsonl ({reason}) and "
+        f"metrics.jsonl ({reason}). Unreadable lines: 0."
+    )
+
+
+def _coverage_line_of_unreadable_metrics(reason: str, count: int = 1) -> str:
+    """The coverage line where `logs.jsonl` is read and `metrics.jsonl` is not."""
+    return (
+        f"Coverage: 1 of 2 files read. Not read: metrics.jsonl ({reason}). "
+        f"Unreadable lines in logs.jsonl: {count}."
+    )
+
+
+def _with_coverage(document: dict, coverage: dict) -> dict:
+    """`document` with the `coverage` member after every other member."""
+    return {**document, "coverage": coverage}
 
 
 def _nothing_received_directories(tmp_path: Path) -> dict[str, Path]:
@@ -2774,10 +2836,12 @@ class TestNothingReceivedAndUnopenable:
         assert getattr(stream_usage, entry)(["--dir", str(directory)]) == 0
 
         captured = capsys.readouterr()
-        assert captured.out == "\n".join(_nothing_received_lines(directory)) + "\n"
+        assert base_output(
+            captured.out, directory
+        ) == "\n".join(_nothing_received_lines(directory)) + "\n"
         assert captured.err == ""
         for absent in ("Totals check", "No metrics.jsonl found", "estimate", "agent row(s)"):
-            assert absent not in captured.out
+            assert absent not in base_output(captured.out, directory)
 
     @pytest.mark.parametrize("options", _VALID_AGENTS_OPTIONS)
     def test_agents_text_nothing_received_keeps_the_four_lines_with_every_option(
@@ -2786,7 +2850,9 @@ class TestNothingReceivedAndUnopenable:
         """CP-325: `agents` prints the same four lines with any valid option combination."""
         assert stream_usage.main(["--dir", str(tmp_path), *options]) == 0
         captured = capsys.readouterr()
-        assert captured.out == "\n".join(_nothing_received_lines(tmp_path)) + "\n"
+        assert base_output(
+            captured.out, tmp_path
+        ) == "\n".join(_nothing_received_lines(tmp_path)) + "\n"
         assert captured.err == ""
 
     @pytest.mark.parametrize("entry", ["main", "check_main"])
@@ -2798,11 +2864,13 @@ class TestNothingReceivedAndUnopenable:
         run = getattr(stream_usage, entry)
 
         assert run([]) == 0
-        assert capsys.readouterr().out.splitlines() == _nothing_received_lines(
+        assert base_output(capsys.readouterr().out, None).splitlines() == _nothing_received_lines(
             tmp_path / ".ka-telemetry"
         )
         assert run(["--dir", "~/elsewhere"]) == 0
-        assert capsys.readouterr().out.splitlines() == _nothing_received_lines(
+        assert base_output(
+            capsys.readouterr().out, "~/elsewhere"
+        ).splitlines() == _nothing_received_lines(
             tmp_path / "elsewhere"
         )
 
@@ -2817,11 +2885,13 @@ class TestNothingReceivedAndUnopenable:
         assert getattr(stream_usage, entry)(["--dir", str(directory), "--json"]) == 0
 
         captured = capsys.readouterr()
-        document = json.loads(captured.out)
+        document = json.loads(base_output(captured.out, directory))
         assert list(document) == ["state", "directory", "message", "checks"]
         assert document == _nothing_received_document(directory)
         assert len(document["checks"]) == 2
-        assert captured.out == json.dumps(document, indent=2, ensure_ascii=True) + "\n"
+        assert base_output(
+            captured.out, directory
+        ) == json.dumps(document, indent=2, ensure_ascii=True) + "\n"
         assert captured.err == ""
         text_lines = _nothing_received_lines(directory)
         assert [document["message"], *document["checks"]] == text_lines[1:]
@@ -2837,9 +2907,9 @@ class TestNothingReceivedAndUnopenable:
     ):
         """CP-326: the same bytes from both commands for the same directory."""
         stream_usage.check_main(["--dir", str(tmp_path), "--json"])
-        from_check = capsys.readouterr().out
+        from_check = base_output(capsys.readouterr().out, tmp_path)
         assert stream_usage.main(["--dir", str(tmp_path), "--json", *options]) == 0
-        from_agents = capsys.readouterr().out
+        from_agents = base_output(capsys.readouterr().out, tmp_path)
 
         assert from_agents == from_check
         assert json.loads(from_agents) == _nothing_received_document(tmp_path)
@@ -2851,14 +2921,15 @@ class TestNothingReceivedAndUnopenable:
         run = getattr(stream_usage, entry)
 
         assert run(["--dir", str(awkward), "--json"]) == 0
-        document = json.loads(capsys.readouterr().out)
+        document = json.loads(base_output(capsys.readouterr().out, awkward))
         assert document == _nothing_received_document(awkward)
         assert document["directory"] == str(awkward)
 
         (awkward / "logs.jsonl").mkdir(parents=True)
         assert run(["--dir", str(awkward), "--json"]) == 0
-        assert json.loads(capsys.readouterr().out) == _unopenable_document(
-            awkward, "Is a directory"
+        assert json.loads(base_output(capsys.readouterr().out, awkward)) == _with_coverage(
+            _unopenable_document(awkward, "Is a directory"),
+            _coverage_of_unread_logs_with_absent_metrics("unopenable", "Is a directory"),
         )
 
     @_needs_a_non_root_user
@@ -2874,18 +2945,28 @@ class TestNothingReceivedAndUnopenable:
         from_agents = capsys.readouterr()
 
         statement = _unopenable_statement(mode_000_logs, "Permission denied")
-        assert from_check.out == from_agents.out == statement + "\n"
+        coverage_line = _coverage_line_of_unread_logs_with_absent_metrics("Permission denied")
+        assert base_output(
+            from_check.out, mode_000_logs
+        ) == base_output(from_agents.out, mode_000_logs) == statement + "\n" + coverage_line + "\n"
         assert from_check.err == from_agents.err == ""
         for absent in ("no logs.jsonl there", "Traceback", "holds no requests", "Check that"):
-            assert absent not in from_check.out
-        assert "agent row(s)" not in from_agents.out and "Total cost_usd" not in from_agents.out
+            assert absent not in base_output(from_check.out, mode_000_logs)
+        assert "agent row(s)" not in base_output(
+            from_agents.out, mode_000_logs
+        ) and "Total cost_usd" not in base_output(from_agents.out, mode_000_logs)
 
     @_ENTRIES
     def test_unopenable_directory_named_logs_jsonl_text(self, entry, directory_named_logs, capsys):
         """CP-327: a directory named `logs.jsonl` — runs as any user, root included."""
         assert getattr(stream_usage, entry)(["--dir", str(directory_named_logs)]) == 0
         captured = capsys.readouterr()
-        assert captured.out == _unopenable_statement(directory_named_logs, "Is a directory") + "\n"
+        assert base_output(captured.out, directory_named_logs) == (
+            _unopenable_statement(directory_named_logs, "Is a directory")
+            + "\n"
+            + _coverage_line_of_unread_logs_with_absent_metrics("Is a directory")
+            + "\n"
+        )
         assert captured.err == ""
 
     @_needs_a_non_root_user
@@ -2904,15 +2985,20 @@ class TestNothingReceivedAndUnopenable:
             assert stream_usage.main(["--dir", str(directory), "--json", *options]) == 0
             from_agents = capsys.readouterr()
 
-            assert from_check.out == from_agents.out
+            assert base_output(from_check.out, directory) == base_output(from_agents.out, directory)
             assert from_check.err == from_agents.err == ""
-            document = json.loads(from_check.out)
-            assert list(document) == ["state", "directory", "message", "reason"]
-            assert document == _unopenable_document(directory, reason)
-            assert from_check.out == json.dumps(document, indent=2) + "\n"
+            document = json.loads(base_output(from_check.out, directory))
+            assert list(document) == ["state", "directory", "message", "reason", "coverage"]
+            assert document == _with_coverage(
+                _unopenable_document(directory, reason),
+                _coverage_of_unread_logs_with_absent_metrics("unopenable", reason),
+            )
+            assert base_output(from_check.out, directory) == json.dumps(document, indent=2) + "\n"
             for absent in ("checks", "rows", "metrics_check", "unreadable_metric_lines"):
                 assert absent not in document
-            assert "no logs.jsonl there" not in from_check.out and "Traceback" not in from_check.out
+            assert "no logs.jsonl there" not in base_output(
+                from_check.out, directory
+            ) and "Traceback" not in base_output(from_check.out, directory)
 
     def test_json_preserves_the_original_reason_without_reading_again(self, tmp_path, capsys):
         """CP-328 and design T4: JSON preserves the one read's reason, including JSON specials."""
@@ -2984,12 +3070,18 @@ class TestNothingReceivedAndUnopenable:
         assert getattr(stream_usage, entry)(["--dir", str(mode_000_directory), *json_flag]) == 0
         captured = capsys.readouterr()
         if json_flag:
-            document = json.loads(captured.out)
-            assert document == _undetermined_logs_document(mode_000_directory, "Permission denied")
+            document = json.loads(base_output(captured.out, mode_000_directory))
+            assert document == _with_coverage(
+                _undetermined_logs_document(mode_000_directory, "Permission denied"),
+                _coverage_of_two_unreadable_files("uninspectable", "uninspectable"),
+            )
             assert document["state"] not in ("nothing_received", "unopenable")
         else:
-            assert captured.out == (
-                _undetermined_logs_statement(mode_000_directory, "Permission denied") + "\n"
+            assert base_output(captured.out, mode_000_directory) == (
+                _undetermined_logs_statement(mode_000_directory, "Permission denied")
+                + "\n"
+                + _coverage_line_of_two_unreadable_files()
+                + "\n"
             )
         assert captured.err == ""
 
@@ -3037,30 +3129,37 @@ class TestUndeterminedLogs:
 
         captured = capsys.readouterr()
         statement = _undetermined_logs_statement(mode_000_directory, "Permission denied")
-        assert captured.out == statement + "\n"
+        assert base_output(
+            captured.out, mode_000_directory
+        ) == statement + "\n" + _coverage_line_of_two_unreadable_files() + "\n"
         assert captured.err == ""
         for absent in ("No stream at", "no logs.jsonl there", "Traceback", "agent row(s)"):
-            assert absent not in captured.out
+            assert absent not in base_output(captured.out, mode_000_directory)
 
     @_ENTRIES
-    def test_cp355_mode_000_directory_json_is_one_document_with_four_members(
+    def test_cp355_mode_000_directory_json_is_one_document_with_four_members_and_coverage(
         self, entry, mode_000_directory, capsys
     ):
         run = getattr(stream_usage, entry)
         assert run(["--dir", str(mode_000_directory)]) == 0
-        text = capsys.readouterr().out
+        text = base_output(capsys.readouterr().out, mode_000_directory)
         assert run(["--dir", str(mode_000_directory), "--json"]) == 0
 
         captured = capsys.readouterr()
-        document = json.loads(captured.out)
+        document = json.loads(base_output(captured.out, mode_000_directory))
         result = stream_usage.read_report_result(stream_usage.build_reader(mode_000_directory))
-        assert list(document) == ["state", "directory", "message", "reason"]
+        assert list(document) == ["state", "directory", "message", "reason", "coverage"]
         assert document["state"] == result.state.value
         assert document["state"] not in ("nothing_received", "unopenable")
         assert document["directory"] == str(mode_000_directory)
-        assert document["message"] + "\n" == text
+        assert document["message"] + "\n" + _coverage_line_of_two_unreadable_files() + "\n" == text
+        assert document["coverage"] == _coverage_of_two_unreadable_files(
+            "uninspectable", "uninspectable"
+        )
         assert document["reason"] == "Permission denied"
-        assert captured.out == json.dumps(document, indent=2) + "\n"
+        assert base_output(
+            captured.out, mode_000_directory
+        ) == json.dumps(document, indent=2) + "\n"
         assert captured.err == ""
 
     @_ENTRIES
@@ -3074,16 +3173,22 @@ class TestUndeterminedLogs:
         captured = capsys.readouterr()
         statement = _undetermined_logs_statement(stream, "Permission denied")
         if json_flag:
-            assert json.loads(captured.out) == _undetermined_logs_document(
-                stream, "Permission denied"
+            assert json.loads(base_output(captured.out, stream)) == _with_coverage(
+                _undetermined_logs_document(stream, "Permission denied"),
+                _coverage_of_unread_logs_with_absent_metrics("uninspectable", "Permission denied"),
             )
         else:
-            assert captured.out == statement + "\n"
+            assert base_output(captured.out, stream) == (
+                statement
+                + "\n"
+                + _coverage_line_of_unread_logs_with_absent_metrics("Permission denied")
+                + "\n"
+            )
         for claim in (
             "No stream at", "no logs.jsonl there", "There is a logs.jsonl",
             "could not be opened", "directory could not",
         ):
-            assert claim not in captured.out
+            assert claim not in base_output(captured.out, stream)
         assert captured.err == ""
 
     @_ENTRIES
@@ -3094,16 +3199,26 @@ class TestUndeterminedLogs:
         missing = tmp_path / "missing"
 
         assert run(["--dir", str(missing)]) == 0
-        assert capsys.readouterr().out == "\n".join(_nothing_received_lines(missing)) + "\n"
+        assert base_output(
+            capsys.readouterr().out, missing
+        ) == "\n".join(_nothing_received_lines(missing)) + "\n"
         assert run(["--dir", str(missing), "--json"]) == 0
-        assert json.loads(capsys.readouterr().out) == _nothing_received_document(missing)
+        assert json.loads(base_output(
+            capsys.readouterr().out, missing
+        )) == _nothing_received_document(missing)
         assert run(["--dir", str(directory_named_logs)]) == 0
-        assert capsys.readouterr().out == (
-            _unopenable_statement(directory_named_logs, "Is a directory") + "\n"
+        assert base_output(capsys.readouterr().out, directory_named_logs) == (
+            _unopenable_statement(directory_named_logs, "Is a directory")
+            + "\n"
+            + _coverage_line_of_unread_logs_with_absent_metrics("Is a directory")
+            + "\n"
         )
         assert run(["--dir", str(directory_named_logs), "--json"]) == 0
-        assert json.loads(capsys.readouterr().out) == _unopenable_document(
-            directory_named_logs, "Is a directory"
+        assert json.loads(base_output(
+            capsys.readouterr().out, directory_named_logs
+        )) == _with_coverage(
+            _unopenable_document(directory_named_logs, "Is a directory"),
+            _coverage_of_unread_logs_with_absent_metrics("unopenable", "Is a directory"),
         )
 
     def test_library_reports_none_and_the_state_and_reason_for_an_undetermined_logs(
@@ -3248,7 +3363,7 @@ class TestCheckCountsUnreadableLogsLines:
             report.metrics_check, skipped_metric_lines=report.skipped_metric_lines
         )
 
-        check = self._json(stream_usage.check_main, _STORED_SET, capsys)
+        check = base_document(self._json(stream_usage.check_main, _STORED_SET, capsys), _STORED_SET)
 
         assert list(check)[:3] == ["unreadable_metric_lines", "metrics_file", "skipped_lines"]
         assert check.pop("metrics_file") == {"state": "read"}
@@ -3257,8 +3372,10 @@ class TestCheckCountsUnreadableLogsLines:
 
     def test_agents_text_and_json_are_unchanged_by_the_count(self, capsys):
         assert stream_usage.main(["--dir", str(_STORED_SET), "--prefix", "kensai"]) == 0
-        text = capsys.readouterr().out
-        as_json = self._json(stream_usage.main, _STORED_SET, capsys, "--prefix", "kensai")
+        text = base_output(capsys.readouterr().out, _STORED_SET)
+        as_json = base_document(
+            self._json(stream_usage.main, _STORED_SET, capsys, "--prefix", "kensai"), _STORED_SET
+        )
         stored = json.loads((_STORED_SET / "expected" / "agents.json").read_text())
 
         assert text.splitlines()[0] == "16 agent row(s), 1 unreadable line(s) skipped."
@@ -3293,7 +3410,9 @@ class TestCheckCountsUnreadableLogsLines:
     def test_the_count_is_whole_file_even_when_no_session_is_shown(self, tmp_path, capsys):
         (tmp_path / "logs.jsonl").write_text("not json\n")
 
-        assert self._check_text(tmp_path, capsys) == [
+        assert base_output(
+            "\n".join(self._check_text(tmp_path, capsys)) + "\n", tmp_path
+        ).splitlines() == [
             _CHECK_LOGS_COUNT.format(count=1),
             f"No metrics.jsonl was found in {tmp_path}, "
             "so no session has a cost metric to check against.",
@@ -3301,10 +3420,12 @@ class TestCheckCountsUnreadableLogsLines:
             "  No sessions to check.",
         ]
         (tmp_path / "metrics.jsonl").write_text("")
-        assert self._check_text(tmp_path, capsys) == [
+        assert base_output(
+            "\n".join(self._check_text(tmp_path, capsys)) + "\n", tmp_path
+        ).splitlines() == [
             _CHECK_LOGS_COUNT.format(count=1), _CHECK_HEADING, "  No sessions to check.",
         ]
-        document = self._json(stream_usage.check_main, tmp_path, capsys)
+        document = base_document(self._json(stream_usage.check_main, tmp_path, capsys), tmp_path)
         assert document["skipped_lines"] == 1 and document["metrics_check"] == []
 
 
@@ -3323,10 +3444,18 @@ class TestReadReport:
         captured = capsys.readouterr()
         statement = _unopenable_statement(tmp_path, "Is a directory")
         if json_flag:
-            assert json.loads(captured.out) == _unopenable_document(tmp_path, "Is a directory")
+            assert json.loads(base_output(captured.out, tmp_path)) == _with_coverage(
+                _unopenable_document(tmp_path, "Is a directory"),
+                _coverage_of_unread_logs_with_absent_metrics("unopenable", "Is a directory"),
+            )
         else:
-            assert captured.out == statement + "\n"
-        assert "no logs.jsonl there" not in captured.out
+            assert base_output(captured.out, tmp_path) == (
+                statement
+                + "\n"
+                + _coverage_line_of_unread_logs_with_absent_metrics("Is a directory")
+                + "\n"
+            )
+        assert "no logs.jsonl there" not in base_output(captured.out, tmp_path)
         assert captured.err == ""
 
     def test_missing_logs_is_none_and_missing_metrics_is_a_state_apart_from_empty(self, tmp_path):
@@ -3385,7 +3514,7 @@ class TestMissingLogs:
         run = getattr(stream_usage, entry)
         missing = tmp_path / "nothing"
         assert run(["--dir", str(missing), *json_flag]) == 0
-        printed = capsys.readouterr().out
+        printed = base_output(capsys.readouterr().out, missing)
         if json_flag:
             assert json.loads(printed) == _nothing_received_document(missing)
         else:
@@ -3395,7 +3524,7 @@ class TestMissingLogs:
         empty.mkdir()
         (empty / "logs.jsonl").write_text("")
         assert run(["--dir", str(empty), *json_flag]) == 0
-        read = capsys.readouterr().out
+        read = base_output(capsys.readouterr().out, empty)
         assert "No stream at" not in read and "holds no requests" not in read
 
     def test_the_path_named_is_the_directory_with_its_leading_tilde_expanded(
@@ -3403,7 +3532,7 @@ class TestMissingLogs:
     ):
         monkeypatch.setenv("HOME", str(tmp_path))
         stream_usage.main(["--dir", "~/elsewhere"])
-        printed = capsys.readouterr().out.splitlines()
+        printed = base_output(capsys.readouterr().out, "~/elsewhere").splitlines()
         assert printed[0] == f"No stream at {tmp_path / 'elsewhere'} — no logs.jsonl there."
         assert f"writing to {tmp_path / 'elsewhere'}:" in printed[-1]
 
@@ -3412,7 +3541,7 @@ class TestMissingLogs:
     ):
         monkeypatch.setenv("HOME", str(tmp_path))
         stream_usage.check_main([])
-        assert capsys.readouterr().out.splitlines() == _nothing_received_lines(
+        assert base_output(capsys.readouterr().out, None).splitlines() == _nothing_received_lines(
             tmp_path / ".ka-telemetry"
         )
 
@@ -3507,7 +3636,7 @@ class TestTotalsCheck:
             + "\n"
         )
         assert stream_usage.check_main(["--dir", str(tmp_path)]) == 0  # a mismatch is not an error
-        assert capsys.readouterr().out == (
+        assert base_output(capsys.readouterr().out, tmp_path) == (
             "Totals check (claude_code.cost.usage vs summed cost_usd):\n"
             "  session=s1  log_cost_usd=1.000000  metric_cost_usd=1.000000\n"
             f"  session=s2  log_cost_usd=1.000000  metric_cost_usd=2.000000  MISMATCH >1% — "
@@ -3532,7 +3661,7 @@ class TestTotalsCheck:
     ):
         self._logs(tmp_path, {"s1": 1.0})
         stream_usage.check_main(["--dir", str(tmp_path), "--json"])
-        absent = json.loads(capsys.readouterr().out)
+        absent = json.loads(base_output(capsys.readouterr().out, tmp_path))
         assert list(absent) == [
             "unreadable_metric_lines", "metrics_file", "skipped_lines", "metrics_check",
             "cost_estimate_note",
@@ -3541,7 +3670,7 @@ class TestTotalsCheck:
         assert [entry["session_id"] for entry in absent["metrics_check"]] == ["s1"]
         assert absent["metrics_check"][0]["metric_cost_usd"] is None
         stream_usage.check_main(["--dir", str(tmp_path)])
-        lines = capsys.readouterr().out.splitlines()
+        lines = base_output(capsys.readouterr().out, tmp_path).splitlines()
         # CP-358: absent names its absence and still checks the session, apart from empty.
         assert lines[0].startswith("No metrics.jsonl was found in ")
         assert "no metric export" in lines[2] and "skipped" not in lines[0]
@@ -3549,7 +3678,7 @@ class TestTotalsCheck:
         for content, unreadable in (("", 0), ("not json\n", 1)):
             (tmp_path / "metrics.jsonl").write_text(content)
             stream_usage.check_main(["--dir", str(tmp_path), "--json"])
-            document = json.loads(capsys.readouterr().out)
+            document = json.loads(base_output(capsys.readouterr().out, tmp_path))
             assert document["unreadable_metric_lines"] == unreadable, "CP-330"
             (entry,) = document["metrics_check"]
             assert entry == {
@@ -3564,7 +3693,7 @@ class TestTotalsCheck:
         (tmp_path / "logs.jsonl").write_text("")
         (tmp_path / "metrics.jsonl").write_text("")
         stream_usage.check_main(["--dir", str(tmp_path)])
-        assert capsys.readouterr().out == (
+        assert base_output(capsys.readouterr().out, tmp_path) == (
             "Totals check (claude_code.cost.usage vs summed cost_usd):\n"
             "  No sessions to check.\n"
         )
@@ -3581,7 +3710,7 @@ class TestTotalsCheck:
     def test_check_json_carries_only_metrics_check_in_the_two_space_form(self, tmp_path, capsys):
         self._logs(tmp_path, {"s1": 1.0})
         stream_usage.check_main(["--dir", str(tmp_path), "--json"])
-        out = capsys.readouterr().out
+        out = base_output(capsys.readouterr().out, tmp_path)
         # CP-330, CP-353, CP-357: the counts and the state stand first, in the two-space form.
         entry = {
             "session_id": "s1", "log_cost_usd": 1.0, "metric_cost_usd": None,
@@ -3602,10 +3731,10 @@ class TestTotalsCheck:
             _metrics_line(_cost_metric([_cost_datapoint("s1", 1.0)])) + "\n"
         )
         stream_usage.main(["--dir", str(tmp_path)])
-        block = _totals_block(capsys.readouterr().out)
+        block = _totals_block(base_output(capsys.readouterr().out, tmp_path))
         stream_usage.check_main(["--dir", str(tmp_path)])
         # CP-301: the check is the block, once its one framing line, the CP-288 marking, is out.
-        *lines, marking = capsys.readouterr().out.splitlines(keepends=True)
+        *lines, marking = base_output(capsys.readouterr().out, tmp_path).splitlines(keepends=True)
         assert marking == _COST_MARKING + "\n"
         assert "".join(lines) == block
 
@@ -3629,7 +3758,7 @@ class TestTotalsCheck:
             [_metrics_line(_cost_metric([_cost_datapoint("s1", 1.0)]))],
         )
         stream_usage.main(["--dir", str(tmp_path), "--where", "query_source=a"])
-        assert _totals_block(capsys.readouterr().out) == (
+        assert _totals_block(base_output(capsys.readouterr().out, tmp_path)) == (
             "Totals check (claude_code.cost.usage vs summed cost_usd):\n"
             "  session=s1  log_cost_usd=1.000000  metric_cost_usd=1.000000\n"
         )
@@ -4509,7 +4638,7 @@ class TestPossibleCauses:
     ):
         self._three_states(tmp_path)
         stream_usage.check_main(["--dir", str(tmp_path), "--json"])
-        document = json.loads(capsys.readouterr().out)
+        document = json.loads(base_output(capsys.readouterr().out, tmp_path))
         assert list(document) == [
             "unreadable_metric_lines", "metrics_file", "skipped_lines", "metrics_check",
             "cost_estimate_note",
@@ -4772,7 +4901,9 @@ class TestMetricsFileUnreadable:
     def test_cp351_metrics_mode_000_check_and_agents_name_the_unreadable_file(
         self, entry, metrics_mode_000, capsys
     ):
-        text = _text_of(getattr(stream_usage, entry), metrics_mode_000, capsys)
+        text = base_output(
+            _text_of(getattr(stream_usage, entry), metrics_mode_000, capsys), metrics_mode_000
+        )
 
         statement = _metrics_unopenable_statement(metrics_mode_000, "Permission denied")
         assert text.splitlines().count(statement) == 1
@@ -4782,7 +4913,10 @@ class TestMetricsFileUnreadable:
         ):
             assert absent not in text
         if entry == "check_main":
-            assert text == _CHECK_LOGS_COUNT.format(count=1) + "\n" + statement + "\n"
+            assert text == (
+                _CHECK_LOGS_COUNT.format(count=1) + "\n" + statement + "\n"
+                + _coverage_line_of_unreadable_metrics("Permission denied") + "\n"
+            )
             assert _COST_MARKING not in text
         else:
             assert "agent row(s)" in text and _COST_MARKING in text
@@ -4827,7 +4961,7 @@ class TestMetricsFileUnreadable:
         """CP-352 takes CP-351's block: the one statement, with no heading, no session line, no
         `No sessions to check.` line, and in `check` no cost marking, since no session is shown."""
         directory = metrics_link_into_mode_000_directory
-        text = _text_of(getattr(stream_usage, entry), directory, capsys)
+        text = base_output(_text_of(getattr(stream_usage, entry), directory, capsys), directory)
 
         statement = _metrics_undetermined_statement(directory, "Permission denied")
         assert text.splitlines().count(statement) == 1
@@ -4837,7 +4971,10 @@ class TestMetricsFileUnreadable:
         ):
             assert absent not in text
         if entry == "check_main":
-            assert text == _CHECK_LOGS_COUNT.format(count=1) + "\n" + statement + "\n"
+            assert text == (
+                _CHECK_LOGS_COUNT.format(count=1) + "\n" + statement + "\n"
+                + _coverage_line_of_unreadable_metrics("Permission denied") + "\n"
+            )
             assert _COST_MARKING not in text
         else:
             assert "agent row(s)" in text and _COST_MARKING in text
@@ -4855,8 +4992,8 @@ class TestMetricsFileUnreadable:
             ),
         )
         for directory, state, reason, statement in cases:
-            text = _text_of(run, directory, capsys)
-            document = _json_of(run, directory, capsys)
+            text = base_output(_text_of(run, directory, capsys), directory)
+            document = base_document(_json_of(run, directory, capsys), directory)
 
             member = document["metrics_file"]
             assert list(member) == ["state", "reason", "message"]
@@ -4880,7 +5017,13 @@ class TestMetricsFileUnreadable:
                 )
             )
             old.pop("metrics_check")
-            # Every other member keeps its name and its value; only `metrics_file` is new.
+            # Every other member keeps its name and its value; `metrics_file` is new, and the
+            # coverage statement follows every other member.
+            assert document.pop("coverage") == {
+                "files_read": 1,
+                "files_not_read": [_unread_entry("metrics.jsonl", state, reason)],
+                "unreadable_records": report.skipped_lines,
+            }
             assert {k: v for k, v in document.items() if k != "metrics_file"} == old
             if entry == "check_main":
                 assert list(document) == [
@@ -4947,7 +5090,7 @@ class TestAbsentMetricsNamesEverySession:
         self, entry, tmp_path, capsys
     ):
         directory = _stored_set_without_metrics(tmp_path / "absent")
-        text = _text_of(getattr(stream_usage, entry), directory, capsys)
+        text = base_output(_text_of(getattr(stream_usage, entry), directory, capsys), directory)
 
         lines = text.splitlines()
         absence = _metrics_absent_line(directory)
@@ -5048,9 +5191,13 @@ class TestAbsentMetricsNamesEverySession:
                 )
             ],
         )
-        absent = _text_of(stream_usage.check_main, tmp_path, capsys).splitlines()
+        absent = base_output(
+            _text_of(stream_usage.check_main, tmp_path, capsys), tmp_path
+        ).splitlines()
         (tmp_path / "metrics.jsonl").write_text("")
-        read = _text_of(stream_usage.check_main, tmp_path, capsys).splitlines()
+        read = base_output(
+            _text_of(stream_usage.check_main, tmp_path, capsys), tmp_path
+        ).splitlines()
 
         assert absent[0] == _metrics_absent_line(tmp_path)
         assert absent[1:] == read
@@ -5064,10 +5211,10 @@ class TestAbsentMetricsNamesEverySession:
         directory = _stored_set_without_metrics(tmp_path / "absent")
         sessions = [
             line.split()[0].removeprefix("session=")
-            for line in _session_lines(_text_of(run, directory, capsys))
+            for line in _session_lines(base_output(_text_of(run, directory, capsys), directory))
         ]
 
-        document = _json_of(run, directory, capsys)
+        document = base_document(_json_of(run, directory, capsys), directory)
 
         entries = document["metrics_check"]
         assert [e["session_id"] for e in entries] == sessions and len(entries) == 8
@@ -5082,7 +5229,7 @@ class TestAbsentMetricsNamesEverySession:
         assert document["cost_estimate_note"] == _COST_MARKING
         assert list(document)[-1] == "cost_estimate_note"
         (directory / "logs.jsonl").write_text("")
-        assert _json_of(run, directory, capsys)["metrics_check"] == []
+        assert base_document(_json_of(run, directory, capsys), directory)["metrics_check"] == []
 
     @_ENTRIES
     def test_cp359_absent_and_empty_metrics_documents_differ_only_by_state(
@@ -5093,8 +5240,8 @@ class TestAbsentMetricsNamesEverySession:
         empty = _stored_set_without_metrics(tmp_path / "empty")
         (empty / "metrics.jsonl").write_text("")
 
-        before = _json_of(run, absent, capsys)
-        after = _json_of(run, empty, capsys)
+        before = base_document(_json_of(run, absent, capsys), absent)
+        after = base_document(_json_of(run, empty, capsys), empty)
 
         assert before["metrics_check"] == after["metrics_check"]
         assert before["metrics_file"] == {"state": "nothing_received"}
@@ -5227,8 +5374,10 @@ class TestMetricsStateInEveryCount:
     def test_cp362_stored_oracle_runs_gain_only_metrics_file_with_state_read(self, capsys):
         stored = json.loads((_STORED_SET / "expected" / "agents.json").read_text())
 
-        agents = _json_of(stream_usage.main, _STORED_SET, capsys, "--prefix", "kensai")
-        check = _json_of(stream_usage.check_main, _STORED_SET, capsys)
+        agents = base_document(
+            _json_of(stream_usage.main, _STORED_SET, capsys, "--prefix", "kensai"), _STORED_SET
+        )
+        check = base_document(_json_of(stream_usage.check_main, _STORED_SET, capsys), _STORED_SET)
 
         assert list(agents) == [
             "unreadable_metric_lines", "metrics_file", *stored, "cost_estimate_note",
@@ -6909,3 +7058,1359 @@ class TestCompareCountsRendering:
         assert "invalid_values" not in json.loads(
             stream_usage.render_json((), (), None, 0, result)
         )["compare"]["b"]
+
+
+# ── A line whose containers are of the wrong kind is skipped whole ─────────
+#
+# `read_log_lines` rejects such a line once, before it takes a record from it, and keeps reading.
+# The six places are `resourceLogs`, `resource`, `scopeLogs`, the resource's `attributes`,
+# `logRecords` and a record's `attributes`; a place holds its named kind, `null`, or nothing.
+
+_ABSENT = object()
+_ARRAY_PLACES = (
+    "resourceLogs",
+    "scopeLogs",
+    "resource.attributes",
+    "logRecords",
+    "record.attributes",
+)
+_OBJECT_PLACES = ("resource",)
+_ALL_PLACES = _ARRAY_PLACES + _OBJECT_PLACES
+_NOT_AN_ARRAY = (0, 1, -3, 2.5, "text", "", True, False, {}, {"key": 1})
+_NOT_AN_OBJECT = (0, 1, -3, 2.5, "text", "", True, False, [], [1])
+_MEASURED_LINE = '{"signal": "logs", "body": {"resourceLogs": 5}}'
+
+
+def _usable_record(session: str = "s1", event: str = "api_request") -> dict:
+    return {
+        "attributes": [
+            _attr("event.name", event),
+            _attr("session.id", session),
+            _attr("cost_usd", 0.5),
+        ]
+    }
+
+
+def _shaped_export(places: dict | None = None) -> dict:
+    """One export holding one usable record, with each place named in `places` set to the value
+    given (`_ABSENT` leaves the place out). The body is never empty."""
+    record = _usable_record()
+    scope = {"logRecords": [record]}
+    resource = {"attributes": [_attr("service.name", "svc")]}
+    entry = {"resource": resource, "scopeLogs": [scope]}
+    body = {"resourceLogs": [entry], "note": 1}
+    holders = {
+        "resourceLogs": (body, "resourceLogs"),
+        "resource": (entry, "resource"),
+        "scopeLogs": (entry, "scopeLogs"),
+        "resource.attributes": (resource, "attributes"),
+        "logRecords": (scope, "logRecords"),
+        "record.attributes": (record, "attributes"),
+    }
+    for place, value in (places or {}).items():
+        holder, key = holders[place]
+        if value is _ABSENT:
+            holder.pop(key, None)
+        else:
+            holder[key] = value
+    return body
+
+
+def _shaped_line(places: dict | None = None) -> str:
+    return json.dumps({"signal": "logs", "body": _shaped_export(places)})
+
+
+def _body_line(body: dict) -> str:
+    return json.dumps({"signal": "logs", "body": body})
+
+
+_WRONG_KIND_CASES = [(place, value) for place in _ARRAY_PLACES for value in _NOT_AN_ARRAY] + [
+    (place, value) for place in _OBJECT_PLACES for value in _NOT_AN_OBJECT
+]
+
+
+@pytest.mark.parametrize(("place", "value"), _WRONG_KIND_CASES, ids=repr)
+def test_each_container_place_of_the_wrong_kind_is_one_skipped_line(place, value):
+    answer = stream_usage.read_log_lines([_shaped_line({place: value})])
+
+    assert answer.records == ()
+    assert answer.skipped == 1
+
+
+def _records_expected_with(place: str, value) -> int:
+    """How many records the one-record export gives once `place` holds the named kind, `null` or
+    nothing: the three walked containers hold the record, so emptying them loses it."""
+    emptied = value is _ABSENT or value is None or value in ([], {})
+    return 0 if place in ("resourceLogs", "scopeLogs", "logRecords") and emptied else 1
+
+
+_ACCEPTED_CASES = [
+    (place, value)
+    for place in _ARRAY_PLACES
+    for value in ([], None, _ABSENT)
+] + [(place, value) for place in _OBJECT_PLACES for value in ({}, None, _ABSENT)]
+
+
+@pytest.mark.parametrize(("place", "value"), _ACCEPTED_CASES, ids=repr)
+def test_the_named_kind_null_and_absence_are_not_the_wrong_shape(place, value):
+    answer = stream_usage.read_log_lines([_shaped_line({place: value})])
+
+    assert answer.skipped == 0
+    assert len(answer.records) == _records_expected_with(place, value)
+
+
+def test_the_readable_line_is_read_as_it_always_was():
+    answer = stream_usage.read_log_lines([_shaped_line()])
+
+    assert answer.skipped == 0
+    (record,) = answer.records
+    assert record.resource_attrs == {"service.name": "svc"}
+    assert record.record_attrs == {"event.name": "api_request", "session.id": "s1", "cost_usd": 0.5}
+
+
+def test_the_measured_line_alone_is_one_skipped_line():
+    answer = stream_usage.read_log_lines([_MEASURED_LINE])
+
+    assert answer.records == ()
+    assert answer.skipped == 1
+
+
+def _line_of(*resources: dict) -> str:
+    return _body_line({"resourceLogs": list(resources), "note": 1})
+
+
+def _resource_of(*scopes: dict, resource: object = None) -> dict:
+    entry = {"scopeLogs": list(scopes)}
+    if resource is not None:
+        entry["resource"] = resource
+    return entry
+
+
+_USABLE_REQUEST = _usable_record("s1")
+_USABLE_SUBAGENT = _usable_record("s1", "subagent_completed")
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        pytest.param(
+            _line_of(
+                _resource_of({"logRecords": [_USABLE_REQUEST]}),
+                _resource_of({"logRecords": [_USABLE_SUBAGENT]}, resource=7),
+            ),
+            id="good-resource-then-bad-resource",
+        ),
+        pytest.param(
+            _line_of(
+                _resource_of({"logRecords": "x"}, resource=[]),
+                _resource_of({"logRecords": [_USABLE_REQUEST]}),
+            ),
+            id="bad-resource-then-good-resource",
+        ),
+        pytest.param(
+            _line_of(
+                _resource_of({"logRecords": [_USABLE_REQUEST]}, {"logRecords": 0}),
+            ),
+            id="good-scope-then-bad-scope-container",
+        ),
+        pytest.param(
+            _line_of(
+                _resource_of({"logRecords": [_USABLE_REQUEST]}),
+                {"scopeLogs": {}, "resource": {"attributes": []}},
+            ),
+            id="good-resource-then-bad-scope-list",
+        ),
+        pytest.param(
+            _line_of(
+                _resource_of(
+                    {"logRecords": [_USABLE_REQUEST, {"attributes": "x"}, _USABLE_SUBAGENT]}
+                ),
+            ),
+            id="good-records-around-a-bad-record",
+        ),
+        pytest.param(
+            _line_of(
+                _resource_of({"logRecords": [_USABLE_REQUEST]}, resource={"attributes": {}}),
+            ),
+            id="bad-resource-attributes-beside-readable-records",
+        ),
+        pytest.param(
+            _line_of(
+                _resource_of(
+                    {"logRecords": [_USABLE_REQUEST, {"attributes": 5}]},
+                    {"logRecords": True},
+                    resource={"attributes": "x"},
+                ),
+                _resource_of({"logRecords": [_USABLE_SUBAGENT]}, resource=3),
+            ),
+            id="several-different-bad-places",
+        ),
+    ],
+)
+def test_a_wrong_shape_anywhere_in_a_line_gives_none_of_its_records(line):
+    answer = stream_usage.read_log_lines([line])
+
+    assert answer.records == ()
+    assert answer.skipped == 1
+
+
+def _records_of(*lines: str) -> tuple[stream_usage.LogRecord, ...]:
+    return stream_usage.read_log_lines(list(lines)).records
+
+
+_GOOD_A = _shaped_line()
+_GOOD_B = _body_line(
+    {
+        "resourceLogs": [
+            {
+                "resource": {"attributes": [_attr("service.name", "other")]},
+                "scopeLogs": [
+                    {
+                        "logRecords": [
+                            _usable_record("s2"),
+                            _usable_record("s2", "subagent_completed"),
+                        ]
+                    }
+                ],
+            }
+        ]
+    }
+)
+_BAD_LINE = _shaped_line({"scopeLogs": {"not": "a list"}})
+_BAD_OTHER = _MEASURED_LINE
+
+
+@pytest.mark.parametrize(
+    ("with_bad", "without_bad", "bad_count"),
+    [
+        pytest.param([_GOOD_A, _BAD_LINE, _GOOD_B], [_GOOD_A, _GOOD_B], 1, id="valid-bad-valid"),
+        pytest.param([_BAD_LINE, _GOOD_A, _GOOD_B], [_GOOD_A, _GOOD_B], 1, id="bad-first"),
+        pytest.param([_GOOD_A, _GOOD_B, _BAD_LINE], [_GOOD_A, _GOOD_B], 1, id="bad-last"),
+        pytest.param(
+            [_BAD_LINE, _GOOD_A, _BAD_OTHER, _GOOD_B, _BAD_LINE],
+            [_GOOD_A, _GOOD_B],
+            3,
+            id="several-bad",
+        ),
+        pytest.param([_BAD_LINE, _BAD_OTHER], [], 2, id="only-bad"),
+    ],
+)
+def test_a_wrong_shape_line_does_not_stop_the_read(with_bad, without_bad, bad_count):
+    answer = stream_usage.read_log_lines(with_bad)
+    reference = stream_usage.read_log_lines(without_bad)
+
+    assert answer.records == reference.records
+    assert answer.skipped == reference.skipped + bad_count
+
+
+def test_a_wrong_shape_line_is_counted_beside_lines_skipped_for_other_reasons():
+    answer = stream_usage.read_log_lines(["{not json", _BAD_LINE, "[1]", '{"body": {}}', _GOOD_A])
+
+    assert len(answer.records) == 1
+    assert answer.skipped == 4
+
+
+def test_allowed_empty_containers_and_nulls_add_no_skip():
+    lines = [
+        _body_line({"resourceLogs": []}),
+        _body_line({"resourceLogs": [{"resource": None, "scopeLogs": None}]}),
+        _body_line({"resourceLogs": [{"resource": {}, "scopeLogs": []}]}),
+        _body_line({"resourceLogs": [{"resource": {"attributes": None}, "scopeLogs": [{}]}]}),
+        _body_line({"resourceLogs": [{"scopeLogs": [{"logRecords": []}]}]}),
+        _body_line({"resourceLogs": [{"scopeLogs": [{"logRecords": None}]}]}),
+        _body_line({"resourceLogs": None, "note": 1}),
+        _GOOD_A,
+    ]
+
+    answer = stream_usage.read_log_lines(lines)
+
+    assert answer.skipped == 0
+    assert len(answer.records) == 1
+
+
+def test_the_object_and_array_places_are_not_interchangeable():
+    assert stream_usage.read_log_lines([_shaped_line({"resource": []})]).skipped == 1
+    assert stream_usage.read_log_lines([_shaped_line({"resource": {}})]).skipped == 0
+    assert stream_usage.read_log_lines([_shaped_line({"resource": None})]).skipped == 0
+    assert stream_usage.read_log_lines([_shaped_line({"resource.attributes": {}})]).skipped == 1
+    for readable in ([], None, _ABSENT):
+        line = _shaped_line({"resource.attributes": readable})
+        assert stream_usage.read_log_lines([line]).skipped == 0
+    assert stream_usage.read_log_lines([_shaped_line({"scopeLogs": {}})]).skipped == 1
+    assert stream_usage.read_log_lines([_shaped_line({"logRecords": {}})]).skipped == 1
+    assert stream_usage.read_log_lines([_shaped_line({"record.attributes": {}})]).skipped == 1
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [[5], [None], ["text"], [[]], [5, None, "x"]],
+)
+def test_non_object_entries_are_counted_with_their_line_once(entries):
+    for place in ("resourceLogs", "scopeLogs", "logRecords"):
+        for line in (
+            _shaped_line({place: [*entries, *_good_entry(place)]}),
+            _shaped_line({place: [*_good_entry(place), *entries]}),
+        ):
+            answer = stream_usage.read_log_lines([line])
+            assert answer.skipped == 1
+            assert answer.records == ()
+
+
+def _good_entry(place: str) -> list:
+    export = _shaped_export()
+    entry = export["resourceLogs"][0]
+    return [
+        {
+            "resourceLogs": entry,
+            "scopeLogs": entry["scopeLogs"][0],
+            "logRecords": entry["scopeLogs"][0]["logRecords"][0],
+        }[place]
+    ]
+
+
+_ODD_ATTRIBUTE_ENTRIES = [
+    5,
+    None,
+    "text",
+    [],
+    {"value": {"stringValue": "keyless"}},
+    {"key": None},
+    {"key": None, "value": {"stringValue": "x"}},
+]
+
+
+@pytest.mark.parametrize("place", ("resource.attributes", "record.attributes"))
+@pytest.mark.parametrize("entry", _ODD_ATTRIBUTE_ENTRIES, ids=repr)
+def test_an_attribute_entry_that_is_not_a_keyed_object_is_counted_with_its_line(place, entry):
+    for entries in ([entry, _attr("kept", "yes")], [_attr("kept", "yes"), entry]):
+        answer = stream_usage.read_log_lines([_shaped_line({place: entries})])
+
+        assert answer.skipped == 1
+        assert answer.records == ()
+
+
+def test_attribute_values_that_cannot_be_decoded_keep_their_old_treatment():
+    odd_values = [
+        _attr("a", None),
+        {"key": "b", "value": 7},
+        {"key": "c"},
+        {"key": "d", "value": []},
+    ]
+    answer = stream_usage.read_log_lines([_shaped_line({"record.attributes": odd_values})])
+    assert answer.skipped == 0 and len(answer.records) == 1
+
+
+@pytest.mark.parametrize("unhashable", [{}, []], ids=repr)
+def test_an_unhashable_attribute_key_skips_the_line_beside_the_shape_check(unhashable):
+    line = _shaped_line({"record.attributes": [{"key": unhashable, "value": {"stringValue": "v"}}]})
+
+    answer = stream_usage.read_log_lines([line])
+
+    assert answer.records == ()
+    assert answer.skipped == 1
+
+
+# ── An attribute key that is an array or an object skips the line whole ────
+#
+# A key that is an array or an object cannot index the flattened map, and stopped both reports
+# (CP-762). The line is now skipped whole and counted once; a number, boolean, string or `null`
+# key reads as it always did (CP-765).
+
+_BAD_KEYS = ([], ["k"], {}, {"a": 1})
+_LOG_ATTRIBUTE_PLACES = ("record.attributes", "resource.attributes")
+
+
+def _bad_attr(bad_key) -> dict:
+    return {"key": bad_key, "value": {"stringValue": "x"}}
+
+
+@pytest.mark.parametrize("place", _LOG_ATTRIBUTE_PLACES)
+@pytest.mark.parametrize("bad_key", _BAD_KEYS, ids=repr)
+def test_a_log_line_with_an_array_or_object_attribute_key_is_skipped_whole(place, bad_key):
+    line = _shaped_line({place: [_bad_attr(bad_key)]})
+
+    answer = stream_usage.read_log_lines([line])
+
+    assert answer.records == ()
+    assert answer.skipped == 1
+
+
+@pytest.mark.parametrize("bad_key", _BAD_KEYS, ids=repr)
+def test_a_valid_record_or_resource_on_a_rejected_log_line_is_not_reported(bad_key):
+    good_record = _usable_record("good")
+    bad_record = {"attributes": [_attr("session.id", "bad"), _bad_attr(bad_key)]}
+    good_resource = {"attributes": [_attr("service.name", "ok")]}
+    bad_resource = {"attributes": [_bad_attr(bad_key)]}
+    in_one_scope = _body_line(
+        {
+            "resourceLogs": [
+                {"scopeLogs": [{"logRecords": [good_record, bad_record, good_record]}]}
+            ]
+        }
+    )
+    across_resources = _body_line(
+        {
+            "resourceLogs": [
+                {"resource": good_resource, "scopeLogs": [{"logRecords": [good_record]}]},
+                {"resource": bad_resource, "scopeLogs": [{"logRecords": [good_record]}]},
+                {"resource": good_resource, "scopeLogs": [{"logRecords": [good_record]}]},
+            ]
+        }
+    )
+
+    for line in (in_one_scope, across_resources):
+        answer = stream_usage.read_log_lines([line])
+
+        assert answer.records == ()
+        assert answer.skipped == 1
+
+
+def test_several_bad_keys_on_one_log_line_count_one_skipped_line():
+    bad_record = {"attributes": [_bad_attr([]), _bad_attr({})]}
+    line = _body_line(
+        {
+            "resourceLogs": [
+                {
+                    "resource": {"attributes": [_bad_attr(["k"]), _bad_attr({"a": 1})]},
+                    "scopeLogs": [{"logRecords": [bad_record, bad_record]}],
+                }
+            ]
+        }
+    )
+
+    answer = stream_usage.read_log_lines([line])
+
+    assert answer.records == ()
+    assert answer.skipped == 1
+
+
+@pytest.mark.parametrize("place", _LOG_ATTRIBUTE_PLACES)
+@pytest.mark.parametrize("key", [7, 1.5, True, False, "plain", ""], ids=repr)
+def test_a_log_attribute_key_that_is_a_number_boolean_string_or_null_is_read_as_before(place, key):
+    line = _shaped_line({place: [{"key": key, "value": {"stringValue": "x"}}]})
+
+    answer = stream_usage.read_log_lines([line])
+
+    assert answer.skipped == 0
+    (record,) = answer.records
+    attributes = record.resource_attrs if place == "resource.attributes" else record.record_attrs
+    assert attributes == {key: "x"}
+
+
+@pytest.mark.parametrize("place", _LOG_ATTRIBUTE_PLACES)
+@pytest.mark.parametrize(
+    "entry",
+    [{"key": None, "value": {"stringValue": "x"}}, {"value": {"stringValue": "y"}}, 5],
+    ids=repr,
+)
+def test_a_null_or_missing_log_attribute_key_counts_the_line(place, entry):
+    line = _shaped_line({place: [entry, _attr("kept", "yes")]})
+
+    answer = stream_usage.read_log_lines([line])
+
+    assert answer.skipped == 1
+    assert answer.records == ()
+
+
+@pytest.mark.parametrize("bad_key", _BAD_KEYS, ids=repr)
+def test_a_bad_attribute_key_beside_a_wrong_kind_container_counts_one_line(bad_key):
+    line = _shaped_line(
+        {"record.attributes": [_bad_attr(bad_key)], "resource.attributes": {"not": "a list"}}
+    )
+
+    answer = stream_usage.read_log_lines([line])
+
+    assert answer.records == ()
+    assert answer.skipped == 1
+
+
+def test_a_bad_key_where_the_reader_does_not_look_is_walked_past():
+    export = _shaped_export()
+    scope = export["resourceLogs"][0]["scopeLogs"][0]
+    scope["scope"] = {"name": "n", "attributes": [_bad_attr([])]}
+    export["resourceLogs"][0]["resource"]["droppedAttributes"] = [_bad_attr({})]
+    scope["logRecords"][0]["body"] = {"attributes": [_bad_attr(["k"])]}
+    export["note"] = {"attributes": [_bad_attr([])]}
+
+    answer = stream_usage.read_log_lines([_body_line(export)])
+
+    assert answer.skipped == 0
+    assert len(answer.records) == 1
+
+
+def test_a_key_line_counts_with_the_unreadable_lines_around_it():
+    lines = [_shaped_line(), "garbage {", _shaped_line({"record.attributes": [_bad_attr([])]})]
+
+    answer = stream_usage.read_log_lines(lines)
+
+    assert len(answer.records) == 1
+    assert answer.skipped == 2
+
+
+def test_a_wrong_kind_sibling_still_rejects_a_line_with_non_object_entries():
+    export = _shaped_export()
+    export["resourceLogs"] = [5, {"scopeLogs": [7, {"logRecords": "x"}]}]
+
+    answer = stream_usage.read_log_lines([_body_line(export)])
+
+    assert answer.records == ()
+    assert answer.skipped == 1
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"resourceLogs": [7]},
+        {"resourceLogs": [None, "x"]},
+        {"resourceLogs": [{"scopeLogs": [5, "x", None]}]},
+        {"resourceLogs": [{"scopeLogs": [5, {"logRecords": [_usable_record()]}]}]},
+        {"resourceLogs": [{"scopeLogs": [{"logRecords": [5, _usable_record()]}]}]},
+    ],
+)
+def test_a_wrong_kind_container_inside_a_non_object_entry_is_counted_for_the_entry_only(body):
+    answer = stream_usage.read_log_lines([_body_line(body)])
+
+    assert answer.skipped == 1
+    assert answer.records == ()
+
+
+# ── A stray entry or an unkeyed attribute counts the whole line once (CP-969, CP-970) ──
+
+_STRAY_ENTRIES = (5, None)
+_CONTAINER_PLACES = ("resourceLogs", "scopeLogs", "logRecords")
+
+
+def test_each_log_container_with_a_non_object_entry_counts_the_line_once():
+    for place in _CONTAINER_PLACES:
+        good = _good_entry(place)
+        for stray in _STRAY_ENTRIES:
+            for entries in ([*good, stray, *good], [stray], [stray, stray, *good]):
+                lines = [_GOOD_A, _shaped_line({place: entries}), _GOOD_B]
+                answer = stream_usage.read_log_lines(lines)
+                reference = stream_usage.read_log_lines([_GOOD_A, _GOOD_B])
+
+                assert answer.skipped == 1
+                assert answer.records == reference.records
+
+
+def test_several_defects_on_one_log_line_count_it_once():
+    export = _shaped_export()
+    entry = export["resourceLogs"][0]
+    entry["scopeLogs"].append(5)
+    entry["scopeLogs"][0]["logRecords"].append(None)
+    entry["scopeLogs"][0]["logRecords"][0]["attributes"].append({"value": {"stringValue": "v"}})
+    entry["resource"]["attributes"].append(7)
+    export["resourceLogs"].append(None)
+
+    answer = stream_usage.read_log_lines([_body_line(export)])
+
+    assert answer.skipped == 1
+    assert answer.records == ()
+
+
+def test_empty_missing_and_null_log_containers_and_a_body_without_resource_logs_are_not_counted():
+    lines = [
+        _body_line({"resourceLogs": []}),
+        _body_line({"resourceLogs": None}),
+        _body_line({"note": 1}),
+        _body_line({"resourceLogs": [{"scopeLogs": []}]}),
+        _body_line({"resourceLogs": [{"scopeLogs": None}]}),
+        _body_line({"resourceLogs": [{}]}),
+        _body_line({"resourceLogs": [{"scopeLogs": [{"logRecords": []}]}]}),
+        _body_line({"resourceLogs": [{"scopeLogs": [{"logRecords": None}]}]}),
+        _body_line({"resourceLogs": [{"scopeLogs": [{}]}]}),
+        _body_line({"resourceLogs": [{"scopeLogs": [{"logRecords": [{}]}]}]}),
+        _body_line(
+            {"resourceLogs": [{"scopeLogs": [{"logRecords": [{"attributes": []}]}]}]}
+        ),
+    ]
+
+    answer = stream_usage.read_log_lines(lines)
+
+    assert answer.skipped == 0
+
+
+@pytest.mark.parametrize("place", ("resource.attributes", "record.attributes"))
+@pytest.mark.parametrize(
+    "entry",
+    [5, {"value": {"stringValue": "v"}}, {"key": None, "value": {"stringValue": "v"}}],
+    ids=repr,
+)
+def test_record_and_resource_attributes_with_a_non_object_or_keyless_entry_count_the_line(
+    place, entry
+):
+    for entries in (
+        [_attr("before", "1"), entry, _attr("after", "2")],
+        [entry, entry],
+    ):
+        answer = stream_usage.read_log_lines([_GOOD_A, _shaped_line({place: entries})])
+
+        assert answer.skipped == 1
+        assert len(answer.records) == 1
+
+
+@pytest.mark.parametrize("place", ("resource.attributes", "record.attributes"))
+@pytest.mark.parametrize("key", [7, 1.5, True, False, "plain", ""], ids=repr)
+def test_numeric_boolean_and_string_attribute_keys_and_undecodable_values_read_as_before(
+    place, key
+):
+    entries = [{"key": key, "value": {"stringValue": "x"}}, {"key": "u", "value": 7}]
+    answer = stream_usage.read_log_lines([_shaped_line({place: entries})])
+
+    assert answer.skipped == 0
+    assert len(answer.records) == 1
+
+
+def test_structured_attribute_keys_are_still_rejected_beside_the_new_forms():
+    for key in ([], {}):
+        line = _shaped_line({"record.attributes": [_attr("a", "b"), _bad_attr(key)]})
+        assert stream_usage.read_log_lines([line]).skipped == 1
+
+
+def test_a_good_record_beside_a_stray_entry_goes_with_its_line():
+    stray = _body_line(
+        {
+            "resourceLogs": [
+                {
+                    "scopeLogs": [
+                        {"logRecords": [5, _usable_record("S"), _usable_record("S")]}
+                    ]
+                }
+            ]
+        }
+    )
+
+    answer = stream_usage.read_log_lines([stray])
+    rows = stream_usage.agent_rows(answer.records)
+
+    assert answer.skipped == 1
+    assert answer.records == ()
+    assert rows == ()
+
+
+# ── A metrics line whose cost path would stop the reports is skipped whole ──
+#
+# `_parse_metric_lines` walks `resourceMetrics` -> `scopeMetrics` -> `metrics` -> (a metric named
+# `claude_code.cost.usage`) `sum` -> `dataPoints` -> a datapoint's `attributes`. A value at one of
+# those places that stopped both reports (CP-764), or an attribute `key` that is an array or an
+# object (CP-763), now skips the line whole and counts it once. Every other value reads as before
+# (CP-765). The kinds that stop the reports were measured at product 4110b1b and are written out
+# here, not worked out by the code under test.
+
+_METRIC_ITERATED_PLACES = ("resourceMetrics", "scopeMetrics", "metrics", "dataPoints", "attributes")
+_METRIC_PLACES = (*_METRIC_ITERATED_PLACES[:3], "sum", *_METRIC_ITERATED_PLACES[3:])
+_JSON_KINDS = (5, 1.5, True, False, 0, "", "x", [], [1], {}, {"a": 1}, None)
+# What is read as it was at each place: `null`, the empty array of an array place, and any object
+# at `sum` (an object with no data points holds none). Every other kind is counted (CP-971). `attributes` is a place of its own: only a
+# list is walked there, and a number or `true` stopped the read at the base.
+_EMPTY_AT_AN_ARRAY_PLACE = ([], None)
+_EMPTY_AT_SUM = ({}, {"a": 1}, None)
+_COUNTED_AT_ATTRIBUTES = (5, 1.5, True, [1])
+
+
+def _same_kind(value, listed) -> bool:
+    """Whether `value` is one of `listed`, `True` and `1` told apart."""
+    return any(type(value) is type(item) and value == item for item in listed)
+
+
+def _is_counted(place: str, value) -> bool:
+    if place == "attributes":
+        return _same_kind(value, _COUNTED_AT_ATTRIBUTES)
+    return not _same_kind(value, _EMPTY_AT_SUM if place == "sum" else _EMPTY_AT_AN_ARRAY_PLACE)
+
+
+def _cost_export(places: dict | None = None, *, session: str = "sid-1", value: float = 1.0) -> dict:
+    """One export holding one cost metric with one datapoint, each place named in `places` set to
+    the value given."""
+    point = _cost_datapoint(session, value)
+    summed = {"aggregationTemporality": 1, "dataPoints": [point]}
+    metric = {"name": "claude_code.cost.usage", "unit": "USD", "sum": summed}
+    scope = {"metrics": [metric]}
+    resource = {"scopeMetrics": [scope]}
+    body = {"resourceMetrics": [resource]}
+    holders = {
+        "resourceMetrics": (body, "resourceMetrics"),
+        "scopeMetrics": (resource, "scopeMetrics"),
+        "metrics": (scope, "metrics"),
+        "sum": (metric, "sum"),
+        "dataPoints": (summed, "dataPoints"),
+        "attributes": (point, "attributes"),
+    }
+    for place, replacement in (places or {}).items():
+        holder, key = holders[place]
+        holder[key] = replacement
+    return body
+
+
+def _parsed(*bodies: dict):
+    return stream_usage._parse_metric_lines([_metrics_line(body) for body in bodies])
+
+
+@pytest.mark.parametrize("value", _JSON_KINDS, ids=repr)
+@pytest.mark.parametrize("place", _METRIC_PLACES)
+def test_each_metrics_place_holding_a_wrong_kind_container_counts_the_line_once(place, value):
+    parsed = _parsed(_cost_export({place: value}))
+
+    if _is_counted(place, value):
+        assert parsed.lines.points == ()
+        assert parsed.lines.skipped == 1
+    else:
+        # Read as before: no skip. Only a place read as empty leaves the datapoint itself out.
+        assert parsed.lines.skipped == 0
+        assert len(parsed.lines.points) == (1 if place == "attributes" else 0)
+    assert parsed.invalid_cost_values_by_session == {}
+
+
+@pytest.mark.parametrize("value", [5, True, "x", [1], 1.5], ids=repr)
+def test_a_cost_metric_whose_sum_is_a_nonempty_string_or_array_is_skipped_whole(value):
+    parsed = _parsed(_cost_export({"sum": value}))
+
+    assert parsed.lines.points == ()
+    assert parsed.lines.skipped == 1
+
+
+def test_a_resource_metrics_of_five_is_skipped_whole():
+    line = '{"signal": "metrics", "body": {"resourceMetrics": 5}}'
+
+    parsed = stream_usage._parse_metric_lines([line])
+
+    assert parsed.lines.points == ()
+    assert parsed.lines.skipped == 1
+    assert stream_usage.read_metric_lines([line]) == ()
+
+
+@pytest.mark.parametrize("bad_key", _BAD_KEYS, ids=repr)
+def test_a_cost_datapoint_attribute_key_that_is_an_array_or_object_skips_the_line(bad_key):
+    parsed = _parsed(_cost_export({"attributes": [_attr("session.id", "s1"), _bad_attr(bad_key)]}))
+
+    assert parsed.lines.points == ()
+    assert parsed.lines.skipped == 1
+    assert parsed.invalid_cost_values_by_session == {}
+
+
+def _cost_metric_of(*points: dict) -> dict:
+    return {"name": "claude_code.cost.usage", "sum": {"dataPoints": list(points)}}
+
+
+def _export_of(*resources: list[dict]) -> dict:
+    """An export with one resource per list of metrics given."""
+    return {"resourceMetrics": [{"scopeMetrics": [{"metrics": metrics}]} for metrics in resources]}
+
+
+@pytest.mark.parametrize("bad_key", _BAD_KEYS, ids=repr)
+def test_a_valid_cost_point_before_or_after_a_bad_key_is_dropped_with_the_line(bad_key):
+    good = _cost_datapoint("good", 1.0)
+    bad = {**_cost_datapoint("bad", 2.0), "attributes": [_bad_attr(bad_key)]}
+    for body in (
+        _export_of([_cost_metric_of(good, bad, good)]),
+        _export_of([_cost_metric_of(good), _cost_metric_of(bad), _cost_metric_of(good)]),
+        _export_of([_cost_metric_of(good)], [_cost_metric_of(bad)], [_cost_metric_of(good)]),
+    ):
+        parsed = _parsed(body)
+
+        assert parsed.lines.points == ()
+        assert parsed.lines.skipped == 1
+
+
+@pytest.mark.parametrize("defect", ["key", "container"])
+def test_a_rejected_metrics_line_leaks_no_invalid_cost_count(defect):
+    invalid = {**_cost_datapoint("sid-1", 1.0), "asDouble": "not a number"}
+    control = _parsed(_export_of([_cost_metric_of(invalid)]))
+    assert control.invalid_cost_values_by_session == {"sid-1": 1}
+
+    if defect == "key":
+        broken = _cost_metric_of({**_cost_datapoint("sid-2", 1.0), "attributes": [_bad_attr([])]})
+    else:
+        broken = {"name": "claude_code.cost.usage", "sum": 5}
+    parsed = _parsed(_export_of([_cost_metric_of(invalid), broken]))
+
+    assert parsed.lines.skipped == 1
+    assert parsed.lines.points == ()
+    assert parsed.invalid_cost_values_by_session == {}
+
+
+def test_several_defects_on_one_metrics_line_count_one():
+    bad_key = {**_cost_datapoint("s", 1.0), "attributes": [_bad_attr({}), _bad_attr([])]}
+    body = {
+        "resourceMetrics": [
+            {"scopeMetrics": 5},
+            {"scopeMetrics": [{"metrics": 7}, {"metrics": [_cost_metric_of(bad_key)]}]},
+            {"scopeMetrics": [{"metrics": [{"name": "claude_code.cost.usage", "sum": "x"}]}]},
+        ]
+    }
+
+    parsed = _parsed(body)
+
+    assert parsed.lines.points == ()
+    assert parsed.lines.skipped == 1
+
+
+def test_a_defect_in_a_later_sibling_removes_the_earlier_valid_sibling():
+    good = _cost_datapoint("good", 1.0)
+    for later in (
+        {"scopeMetrics": 5},
+        {"scopeMetrics": [{"metrics": 5}]},
+        {"scopeMetrics": [{"metrics": [{"name": "claude_code.cost.usage", "sum": 5}]}]},
+        {
+            "scopeMetrics": [
+                {"metrics": [{"name": "claude_code.cost.usage", "sum": {"dataPoints": 5}}]}
+            ]
+        },
+    ):
+        earlier = _export_of([_cost_metric_of(good)])["resourceMetrics"][0]
+        body = {"resourceMetrics": [earlier, later]}
+
+        parsed = _parsed(body)
+
+        assert parsed.lines.points == ()
+        assert parsed.lines.skipped == 1
+
+
+@pytest.mark.parametrize("key", [7, 1.5, True, False, "plain", ""], ids=repr)
+def test_a_cost_datapoint_attribute_key_that_is_a_number_boolean_or_string_is_read_as_before(key):
+    attributes = [_attr("session.id", "s1"), {"key": key, "value": {"stringValue": "x"}}]
+    parsed = _parsed(_cost_export({"attributes": attributes}))
+
+    assert parsed.lines.skipped == 0
+    (point,) = parsed.lines.points
+    assert point.attrs == {"session.id": "s1", key: "x"}
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [None, 5, "x", [], {"value": {"stringValue": "v"}}, {"key": None}],
+    ids=repr,
+)
+def test_cost_point_attributes_with_a_non_object_or_keyless_entry_count_the_line(entry):
+    good = _cost_datapoint("good", 1.0)
+    bad = {**_cost_datapoint("bad", 2.0), "attributes": [_attr("session.id", "bad"), entry]}
+    for body in (
+        _cost_export({"attributes": [_attr("session.id", "s1"), entry]}),
+        _export_of([_cost_metric_of(good, bad, good)]),
+        _export_of([_cost_metric_of(good)], [_cost_metric_of(bad)]),
+    ):
+        parsed = _parsed(body)
+
+        assert parsed.lines.points == ()
+        assert parsed.lines.skipped == 1
+        assert parsed.invalid_cost_values_by_session == {}
+
+
+def test_a_bad_sibling_removes_earlier_good_points_and_invalid_value_counts():
+    invalid = {**_cost_datapoint("sid-1", 1.0), "asDouble": "not a number"}
+    good = _cost_datapoint("good", 1.0)
+    for later in ({"scopeMetrics": [None]}, {"scopeMetrics": [{"metrics": [0]}]}):
+        earlier = _export_of([_cost_metric_of(invalid, good)])["resourceMetrics"][0]
+
+        parsed = _parsed({"resourceMetrics": [earlier, later]})
+
+        assert parsed.lines.points == ()
+        assert parsed.lines.skipped == 1
+        assert parsed.invalid_cost_values_by_session == {}
+
+
+_ARRAY_PLACES_WITH_ENTRIES = ("resourceMetrics", "scopeMetrics", "metrics", "dataPoints")
+
+
+@pytest.mark.parametrize("entry", [5, None, "x", []], ids=repr)
+@pytest.mark.parametrize("place", _ARRAY_PLACES_WITH_ENTRIES)
+def test_a_non_object_entry_at_each_metrics_array_place_counts_the_line_once(place, entry):
+    for entries in ([entry], [entry, entry]):
+        base = _cost_export()
+        holder = {
+            "resourceMetrics": base,
+            "scopeMetrics": base["resourceMetrics"][0],
+            "metrics": base["resourceMetrics"][0]["scopeMetrics"][0],
+            "dataPoints": base["resourceMetrics"][0]["scopeMetrics"][0]["metrics"][0]["sum"],
+        }[place]
+        holder[place] = [*holder[place], *entries]
+
+        parsed = _parsed(base)
+
+        assert parsed.lines.points == ()
+        assert parsed.lines.skipped == 1
+
+
+def test_null_absent_and_empty_metrics_containers_are_not_counted():
+    cost = _cost_metric_of(_cost_datapoint("s1", 1.0))
+    bodies = [
+        {"resourceMetrics": None},
+        {"resourceMetrics": []},
+        {"note": 1},
+        {"resourceMetrics": [{}]},
+        {"resourceMetrics": [{"scopeMetrics": None}]},
+        {"resourceMetrics": [{"scopeMetrics": []}]},
+        {"resourceMetrics": [{"scopeMetrics": [{}]}]},
+        {"resourceMetrics": [{"scopeMetrics": [{"metrics": None}]}]},
+        {"resourceMetrics": [{"scopeMetrics": [{"metrics": []}]}]},
+        _export_of([{"name": "claude_code.cost.usage"}]),
+        _export_of([{"name": "claude_code.cost.usage", "sum": None}]),
+        _export_of([{"name": "claude_code.cost.usage", "sum": {}}]),
+        _export_of([{"name": "claude_code.cost.usage", "sum": {"dataPoints": None}}]),
+        _export_of([{"name": "claude_code.cost.usage", "sum": {"dataPoints": []}}]),
+        _export_of([cost]),
+    ]
+
+    parsed = _parsed(*bodies)
+
+    assert parsed.lines.skipped == 0
+    assert len(parsed.lines.points) == 1
+
+
+@pytest.mark.parametrize("bad", [{"sum": 5}, {"sum": "x"}, {"sum": [1]}, {"sum": True}], ids=repr)
+def test_a_non_cost_metric_with_sum_five_or_a_bad_key_is_walked_past(bad):
+    other = {"name": "other", **bad}
+    other_with_bad_key = {
+        "name": "other",
+        "sum": {"dataPoints": [{**_cost_datapoint("o", 1.0), "attributes": [_bad_attr([])]}]},
+    }
+    cost = _cost_metric_of(_cost_datapoint("s1", 1.0))
+    for metrics in ([other, cost], [cost, other], [other_with_bad_key, cost]):
+        parsed = _parsed(_export_of(metrics))
+
+        assert parsed.lines.skipped == 0
+        assert [point.attrs["session.id"] for point in parsed.lines.points] == ["s1"]
+
+
+@pytest.mark.parametrize("entry", [5, None, "x", [], 1.5, True], ids=repr)
+def test_non_object_entries_and_keyless_attributes_count_the_line_and_odd_values_do_not(entry):
+    good_point = _cost_datapoint("s1", 1.0)
+    keyless = {
+        **_cost_datapoint("s2", 3.0),
+        "attributes": [{"value": {"stringValue": "v"}}],
+    }
+    odd_value = {
+        **_cost_datapoint("s3", 4.0),
+        "attributes": [{"key": "a", "value": 7}, {"key": "b"}],
+    }
+    body = {
+        "resourceMetrics": [
+            entry,
+            {"scopeMetrics": [entry, {"metrics": [entry, _cost_metric_of(entry, good_point)]}]},
+        ]
+    }
+
+    counted = _parsed(body)
+    keyless_point = _parsed(_export_of([_cost_metric_of(good_point, keyless)]))
+    odd = _parsed(_export_of([_cost_metric_of(good_point, odd_value)]))
+
+    assert counted.lines.skipped == 1 and counted.lines.points == ()
+    assert keyless_point.lines.skipped == 1 and keyless_point.lines.points == ()
+    assert odd.lines.skipped == 0
+    assert [point.value for point in odd.lines.points] == [1.0, 4.0]
+
+
+@pytest.mark.parametrize("attributes", [{}, {"a": 1}, "x", "", 0, False, None], ids=repr)
+def test_another_metrics_bad_sum_or_resource_and_non_list_point_attributes_keep_their_base_result(
+    attributes,
+):
+    other = {"name": "other", "sum": 5}
+    other_entries = {"name": "other", "sum": {"dataPoints": [5, None]}}
+    cost = _cost_metric_of({**_cost_datapoint("s1", 1.0), "attributes": attributes})
+    body = _export_of([other, other_entries, cost])
+    body["resourceMetrics"][0]["resource"] = {"attributes": [5, {"value": 1}]}
+
+    parsed = _parsed(body)
+    no_cost_point = _parsed(_export_of([other, {"name": "unrelated"}]))
+
+    assert parsed.lines.skipped == 0
+    assert len(parsed.lines.points) == 1
+    assert no_cost_point.lines.skipped == 0 and no_cost_point.lines.points == ()
+
+
+@pytest.mark.parametrize("resource", [5, True, "x", [1], {"attributes": [_bad_attr([])]}], ids=repr)
+def test_a_resource_attribute_of_a_metrics_line_is_not_read(resource):
+    body = _cost_export()
+    body["resourceMetrics"][0]["resource"] = resource
+
+    parsed = _parsed(body)
+
+    assert parsed.lines.skipped == 0
+    assert len(parsed.lines.points) == 1
+
+
+# ── `--compare`: a side figure that could not be added up is left out of the report ──
+
+_COMPARE_LABELS = dict(
+    zip(
+        SUMMED_FIELDS,
+        ("input", "output", "cache_read", "cache_creation", "cost_usd", "duration_ms"),
+    )
+)
+_SIDE_TOTALS = dict(zip(SUMMED_FIELDS, (30, 20, 10, 5, 1.5, 400)))
+
+
+def _figure_side(label, *, unavailable=(), counts=None):
+    """A side of two runs, built in code, whose figures in `unavailable` are `None`."""
+    totals = {name: None if name in unavailable else v for name, v in _SIDE_TOTALS.items()}
+    means = {name: None if v is None else v / 2 for name, v in totals.items()}
+    return stream_usage.CompareGroup(
+        value=label,
+        run_count=2,
+        totals=stream_usage.CompareTotals(**totals),
+        mean_per_run=stream_usage.CompareTotals(**means),
+        mean_cost_per_run=means["cost_usd"],
+        **({"invalid_values": counts} if counts else {}),
+    )
+
+
+def _figure_result(a=None, b=None, *, diff=0.25, ratio=2.0):
+    return stream_usage.CompareResult("arm", "x", "y", a, b, diff, ratio)
+
+
+def _compare_text(result, *, omit=True):
+    text = stream_usage.render((), (), None, 0, result, omit_unaddable_totals=omit)
+    return text.split("--compare arm x y:\n")[1].splitlines()
+
+
+def _compare_json(result, *, omit=True):
+    document = stream_usage.render_json((), (), None, 0, result, omit_unaddable_totals=omit)
+    return json.loads(document)["compare"]
+
+
+def test_default_render_is_the_strict_contract():
+    result = _figure_result(_figure_side("x"), _figure_side("y"))
+    assert stream_usage.render((), (), None, 0, result) == stream_usage.render(
+        (), (), None, 0, result, omit_unaddable_totals=False
+    )
+    assert stream_usage.render_json((), (), None, 0, result) == stream_usage.render_json(
+        (), (), None, 0, result, omit_unaddable_totals=False
+    )
+    # With every figure available the keyword changes nothing either.
+    assert stream_usage.render((), (), None, 0, result) == stream_usage.render(
+        (), (), None, 0, result, omit_unaddable_totals=True
+    )
+    assert stream_usage.render_json((), (), None, 0, result) == stream_usage.render_json(
+        (), (), None, 0, result, omit_unaddable_totals=True
+    )
+
+
+@pytest.mark.parametrize("figure", SUMMED_FIELDS)
+def test_default_render_raises_on_unavailable_comparison_value(figure):
+    result = _figure_result(_figure_side("x", unavailable=(figure,)), _figure_side("y"))
+    with pytest.raises(TypeError):
+        stream_usage.render((), (), None, 0, result)
+    with pytest.raises(TypeError):
+        stream_usage.render_json((), (), None, 0, result)
+
+
+def test_text_side_without_cost_prints_runs_only_first_line():
+    result = _figure_result(_figure_side("x", unavailable=("cost_usd",)), _figure_side("y"))
+    lines = _compare_text(result)
+    assert lines[0] == "  x: runs=2"
+    assert lines[1] == (
+        "    totals:  input=30 output=20 cache_read=10 cache_creation=5 duration_ms=400"
+    )
+    assert lines[2] == (
+        "    per run: input=15.00 output=10.00 cache_read=5.00 cache_creation=2.50 "
+        "duration_ms=200.00"
+    )
+    assert "cost_usd=" not in lines[1] + lines[2]
+    assert lines[3].startswith("  y: runs=2  mean_cost_per_run=0.750000  total_cost_usd=1.500000")
+    assert not [line for line in lines if line.startswith(("  y - x", "  y / x"))]
+
+
+@pytest.mark.parametrize("figure", [name for name in SUMMED_FIELDS if name != "cost_usd"])
+def test_text_other_items_keep_order_and_single_spacing(figure):
+    full = _compare_text(_figure_result(_figure_side("x"), _figure_side("y")))
+    result = _figure_result(_figure_side("x", unavailable=(figure,)), _figure_side("y"))
+    lines = _compare_text(result)
+    label = _COMPARE_LABELS[figure]
+    for shown, whole in ((lines[1], full[1]), (lines[2], full[2])):
+        items = whole.split(":", 1)[1].strip().split(" ")
+        kept = [item for item in items if not item.startswith(f"{label}=")]
+        assert shown.split(":", 1)[1].strip() == " ".join(kept)
+        assert f"{label}=" not in shown and "  " not in shown.split(":", 1)[1].strip()
+    assert lines[0] == full[0] and lines[3:] == full[3:]
+
+
+def test_text_non_cost_failure_leaves_cost_and_diff_lines():
+    side = _figure_side("x", unavailable=("input_tokens",))
+    lines = _compare_text(_figure_result(side, _figure_side("y")))
+    assert lines[0] == "  x: runs=2  mean_cost_per_run=0.750000  total_cost_usd=1.500000"
+    assert "  y - x = 0.250000" in lines and "  y / x = 2.000000" in lines
+
+
+def test_text_invalid_mark_goes_with_its_omitted_item_only():
+    counts = {"input_tokens": 2, "cost_usd": 1, "duration_ms": 3}
+    side = _figure_side("x", unavailable=("input_tokens",), counts=counts)
+    lines = _compare_text(_figure_result(side, _figure_side("y")))
+    assert lines[0] == (
+        "  x: runs=2  mean_cost_per_run=0.750000 (invalid: 1)  total_cost_usd=1.500000 (invalid: 1)"
+    )
+    assert "input" not in lines[1] and "(invalid: 2)" not in lines[1] + lines[2]
+    assert lines[1].endswith("cost_usd=1.500000 (invalid: 1) duration_ms=400 (invalid: 3)")
+    cost_gone = _figure_side("x", unavailable=("cost_usd",), counts=counts)
+    lines = _compare_text(_figure_result(cost_gone, _figure_side("y")))
+    assert lines[0] == "  x: runs=2"
+    assert "(invalid: 1)" not in lines[1] + lines[2]
+    assert lines[1].startswith("    totals:  input=30 (invalid: 2) output=20")
+
+
+def test_json_side_figures_are_null_and_members_kept():
+    today = _compare_json(_figure_result(_figure_side("x"), _figure_side("y")))
+    side = _figure_side("x", unavailable=("cost_usd",))
+    result = _figure_result(side, _figure_side("y"), diff=None, ratio=None)
+    compared = _compare_json(result)
+    assert list(compared) == list(today) and list(compared["a"]) == list(today["a"])
+    assert compared["a"]["total_cost_usd"] is None and compared["a"]["mean_cost_per_run"] is None
+    assert compared["a"]["totals"]["cost_usd"] is None
+    assert compared["a"]["mean_per_run"]["cost_usd"] is None
+    assert compared["a"]["totals"]["input_tokens"] == 30
+    assert compared["diff"] is None and compared["ratio"] is None
+    assert compared["b"] == today["b"]
+    duration_gone = _figure_side("x", unavailable=("duration_ms",))
+    other = _compare_json(_figure_result(duration_gone, _figure_side("y")))
+    assert other["a"]["totals"]["duration_ms"] is None and other["a"]["total_cost_usd"] == 1.5
+    assert other["diff"] == 0.25 and list(other["a"]["totals"]) == list(SUMMED_FIELDS)
+
+
+def test_json_invalid_values_stay_as_they_were():
+    counts = {"cost_usd": 1, "input_tokens": 2}
+    side = _figure_side("x", unavailable=("cost_usd", "input_tokens"), counts=counts)
+    compared = _compare_json(_figure_result(side, _figure_side("y"), diff=None, ratio=None))
+    assert compared["a"]["invalid_values"] == counts
+    assert list(compared["a"])[-2:] == ["mean_per_run", "invalid_values"]
+
+
+def test_a_side_that_matched_nothing_still_reads_no_runs():
+    cost_gone = _figure_side("y", unavailable=("cost_usd",))
+    lines = _compare_text(_figure_result(None, cost_gone, diff=None, ratio=None))
+    assert lines[0] == "  x: no runs" and lines[1] == "  y: runs=2"
+    nothing_matched = _figure_result(None, _figure_side("y"), diff=None, ratio=None)
+    assert _compare_json(nothing_matched)["a"] is None
+
+
+def test_equal_a_and_b_values_each_print_their_own_side():
+    result = stream_usage.CompareResult(
+        "arm",
+        "x",
+        "x",
+        _figure_side("x", unavailable=("cost_usd",)),
+        _figure_side("x", unavailable=("input_tokens",)),
+        None,
+        None,
+    )
+    text = stream_usage.render((), (), None, 0, result, omit_unaddable_totals=True)
+    lines = text.split("--compare arm x x:\n")[1].splitlines()
+    assert lines[0] == "  x: runs=2"
+    second = next(i for i, line in enumerate(lines[1:], 1) if line.startswith("  x:"))
+    assert lines[second] == "  x: runs=2  mean_cost_per_run=0.750000  total_cost_usd=1.500000"
+    assert "input=" in lines[1] and "input=" not in lines[second + 1]
+    document = json.loads(
+        stream_usage.render_json((), (), None, 0, result, omit_unaddable_totals=True)
+    )
+    assert document["compare"]["a"]["total_cost_usd"] is None
+    assert document["compare"]["b"]["total_cost_usd"] == 1.5
+    assert document["compare"]["b"]["totals"]["input_tokens"] is None
+
+
+# ── The report total, and the lines that name what could not be added up ──────
+
+_TOTAL_NOTICE = (
+    "The total cost_usd of the rows is left out of this report: "
+    "ka-telemetry could not add up their cost_usd values."
+)
+_BIG_COST = 1e308
+
+
+def _side_notice(side, figures, other="y", *, cost=False):
+    """The change text's sentence for a side: with `cost` the one that adds the two lines."""
+    if cost:
+        return (
+            f"The {figures} figures of --compare side {side} are left out of this report, and so "
+            f"are the {other} - {side} and {other} / {side} lines: ka-telemetry could not add up "
+            f"the side's {figures} values."
+        )
+    return (
+        f"The {figures} figures of --compare side {side} are left out of this report: "
+        f"ka-telemetry could not add up the side's {figures} values."
+    )
+
+
+def _cost_rows(*costs):
+    return tuple(_counted_row(session_id=f"s{n}", cost_usd=cost) for n, cost in enumerate(costs))
+
+
+def _omitting_text(rows, result=None, **options):
+    return stream_usage.render(rows, (), (), 0, result, omit_unaddable_totals=True, **options)
+
+
+def _omitting_json(rows, result=None, **options):
+    document = stream_usage.render_json(
+        rows, (), (), 0, result, omit_unaddable_totals=True, **options
+    )
+    return json.loads(document)
+
+
+def _total_line(text):
+    return [line for line in text.splitlines() if line.startswith("Total cost_usd:")]
+
+
+@pytest.mark.parametrize(
+    "costs", [(), (0.25,), (0.5, 0.25), (math.inf,), (math.nan, 1.0)], ids=str
+)
+def test_default_render_prints_total_and_no_notice(costs):
+    rows = _cost_rows(*costs)
+    plain, omitting = stream_usage.render(rows, (), (), 0, None), _omitting_text(rows)
+    assert plain == omitting and len(_total_line(plain)) == 1
+    assert "left out of this report" not in plain
+    document = stream_usage.render_json(rows, (), (), 0, None)
+    assert document == stream_usage.render_json(rows, (), (), 0, None, omit_unaddable_totals=True)
+    assert "totals_not_added_up" not in document
+    for call in (stream_usage.render, stream_usage.render_json):
+        with pytest.raises(OverflowError):
+            call(_cost_rows(_BIG_COST, _BIG_COST), (), (), 0, None)
+
+
+def test_total_that_cannot_be_added_is_left_out_in_text():
+    rows = _cost_rows(_BIG_COST, _BIG_COST)
+    lines = _omitting_text(rows).splitlines()
+    assert lines[0] == "2 agent row(s), 0 unreadable line(s) skipped."
+    assert lines[1] == _TOTAL_NOTICE
+    assert not _total_line("\n".join(lines))
+    for number, row in enumerate(rows):  # tied costs keep their arrival order
+        alone = _omitting_text((row,)).splitlines()
+        assert alone[1:3] == lines[2 + 2 * number : 4 + 2 * number]
+
+
+def test_an_invalid_mark_goes_with_the_total_line_in_text_and_stays_in_json():
+    rows = (_counted_row(cost_usd=_BIG_COST, counts={"cost_usd": 2}), *_cost_rows(_BIG_COST))
+    assert "(invalid: 2)" not in "\n".join(_omitting_text(rows).splitlines()[0:2])
+    assert not _total_line(_omitting_text(rows))
+    assert _omitting_json(rows)["invalid_values"] == {"total_cost_usd": 2}
+
+
+def test_total_that_cannot_be_added_is_null_in_json():
+    rows = _cost_rows(_BIG_COST, _BIG_COST)
+    document = _omitting_json(rows)
+    assert list(document)[:3] == ["skipped_lines", "totals_not_added_up", "total_cost_usd"]
+    assert document["totals_not_added_up"] == [
+        {"compare_side": None, "figures_not_added_up": ["cost_usd"]}
+    ]
+    assert document["total_cost_usd"] is None
+    for row, entry in zip(rows, document["rows"]):
+        assert entry == _omitting_json((row,))["rows"][0]
+
+
+def test_the_member_follows_the_leading_members_and_skipped_lines():
+    document = _omitting_json(
+        _cost_rows(_BIG_COST, _BIG_COST), skipped_metric_lines=3, metrics_state=None
+    )
+    keys = list(document)
+    assert keys.index("totals_not_added_up") == keys.index("skipped_lines") + 1
+    first = _omitting_text(_cost_rows(_BIG_COST, _BIG_COST), skipped_metric_lines=3).splitlines()
+    assert first[1] == _TOTAL_NOTICE and "unreadable" in first[0]
+
+
+def _sides(a, b, a_value="x", b_value="y"):
+    return stream_usage.CompareResult("arm", a_value, b_value, a, b, None, None)
+
+
+def test_groups_are_ordered_total_then_a_then_b():
+    rows = _cost_rows(_BIG_COST, _BIG_COST)
+    result = _sides(
+        _figure_side("x", unavailable=("cost_usd",)),
+        _figure_side("y", unavailable=("input_tokens",)),
+    )
+    lines = _omitting_text(rows, result).splitlines()
+    assert lines[1:4] == [
+        _TOTAL_NOTICE,
+        _side_notice("x", "cost_usd", cost=True),
+        _side_notice("y", "input"),
+    ]
+    entries = _omitting_json(rows, result)["totals_not_added_up"]
+    assert entries == [
+        {"compare_side": None, "figures_not_added_up": ["cost_usd"]},
+        {"compare_side": "x", "figures_not_added_up": ["cost_usd"]},
+        {"compare_side": "y", "figures_not_added_up": ["input_tokens"]},
+    ]
+    same = _sides(
+        _figure_side("x", unavailable=("cost_usd",)),
+        _figure_side("x", unavailable=("duration_ms",)),
+        b_value="x",
+    )
+    entries = _omitting_json((), same)["totals_not_added_up"]
+    assert [entry["compare_side"] for entry in entries] == ["x", "x"]
+    assert [e["figures_not_added_up"] for e in entries] == [["cost_usd"], ["duration_ms"]]
+    named = [line for line in _omitting_text((), same).splitlines() if "--compare side" in line]
+    assert len(named) == 2
+
+
+def test_notice_names_the_side_by_value_and_its_figures_in_field_order():
+    side = _figure_side("x", unavailable=("duration_ms", "input_tokens", "cost_usd"))
+    result = _sides(side, _figure_side("y"))
+    lines = _omitting_text((), result).splitlines()
+    assert lines[1] == _side_notice("x", "input, cost_usd, duration_ms", cost=True)
+    no_cost = _sides(_figure_side("x", unavailable=("output_tokens", "cache_read_tokens")), None)
+    assert _omitting_text((), no_cost).splitlines()[1] == _side_notice(
+        "x", "output, cache_read"
+    )
+    entry = _omitting_json((), result)["totals_not_added_up"][0]
+    assert entry["figures_not_added_up"] == ["input_tokens", "cost_usd", "duration_ms"]
+
+
+@pytest.mark.parametrize("value", [math.inf, -math.inf, math.nan], ids=repr)
+def test_a_total_that_adds_to_a_single_nonfinite_value_prints(value):
+    rows = _cost_rows(value, 0.5)
+    for output in (_omitting_text(rows), stream_usage.render(rows, (), (), 0, None)):
+        assert _total_line(output) == [f"Total cost_usd: {value:.6f}"]
+        assert "left out of this report" not in output
+    document = _omitting_json(rows)
+    assert "totals_not_added_up" not in document
+    assert repr(document["total_cost_usd"]) == repr(value)
+
+
+def test_opposite_infinities_leave_the_total_out():
+    rows = _cost_rows(math.inf, -math.inf)
+    text = _omitting_text(rows)
+    assert text.splitlines()[1] == _TOTAL_NOTICE and not _total_line(text)
+    assert "cost_usd=inf" in text and "cost_usd=-inf" in text
+    document = _omitting_json(rows)
+    assert document["total_cost_usd"] is None and document["totals_not_added_up"]
+
+
+def test_integer_cost_total_too_large_to_print():
+    rows = _cost_rows(10**308, 10**308)
+    text = _omitting_text(rows)
+    assert text.splitlines()[1] == _TOTAL_NOTICE and not _total_line(text)
+    document = _omitting_json(rows)
+    assert document["total_cost_usd"] == 2 * 10**308 and type(document["total_cost_usd"]) is int
+    assert "totals_not_added_up" not in document
+    with pytest.raises(OverflowError):
+        stream_usage.render(rows, (), (), 0, None)
+    assert json.loads(stream_usage.render_json(rows, (), (), 0, None)) == document
+
+
+def test_total_is_added_in_the_order_the_report_lists_it():
+    assert math.fsum([_BIG_COST, -_BIG_COST, _BIG_COST]) == _BIG_COST  # that order would add up
+    ranked = _cost_rows(_BIG_COST, -_BIG_COST, _BIG_COST)  # the report lists the larger first
+    text = _omitting_text(ranked)
+    assert text.splitlines()[1] == _TOTAL_NOTICE and not _total_line(text)
+    assert _omitting_json(ranked)["total_cost_usd"] is None
+    assert _total_line(_omitting_text(_cost_rows(_BIG_COST, -_BIG_COST))) == [
+        "Total cost_usd: 0.000000"
+    ]
+
+
+@pytest.mark.parametrize(
+    "costs",
+    [(), (0.5,), (_BIG_COST, _BIG_COST), (math.inf, -math.inf), (math.inf,), (10**308, 10**308)],
+    ids=["none", "finite", "overflow", "opposite infinities", "one infinity", "integer 10**308"],
+)
+def test_total_and_notice_are_decided_together(costs):
+    rows = _cost_rows(*costs)
+    text, document = _omitting_text(rows), _omitting_json(rows)
+    assert bool(_total_line(text)) != (_TOTAL_NOTICE in text.splitlines())
+    named = any(e["compare_side"] is None for e in document.get("totals_not_added_up", []))
+    if costs == (10**308, 10**308):
+        # The whole number prints in JSON though the text cannot: the two forms differ, once each.
+        assert not _total_line(text) and not named and document["total_cost_usd"] is not None
+    else:
+        assert (document["total_cost_usd"] is None) == named
+
+
+def test_no_rows_gives_no_notice():
+    assert "left out" not in _omitting_text(())
+    assert _omitting_json(())["total_cost_usd"] == 0
+    assert "totals_not_added_up" not in _omitting_json(())

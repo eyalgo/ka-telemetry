@@ -380,4 +380,9 @@ def test_module_delegates_arbitrary_arguments(
     result = _same_stdout_and_status(installed, home, "context", str(transcript))
 
     assert result.returncode == 0, result.stderr
-    assert result.stdout == "Context size: 321 tokens\n"
+    assert result.stdout == (
+        "Context size: 321 tokens\n"
+        "Transcripts read: 1. Records read: 1. Unreadable lines: 0.\n"
+        f"ka-telemetry read {transcript} to its end, so no file was left unread.\n"
+        "Everything the figures above come from was read, with no line unreadable.\n"
+    )

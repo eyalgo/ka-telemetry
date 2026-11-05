@@ -4,8 +4,9 @@
 `runs`, `steps`, `receive`, `agents`, `check` and `turn-on` hand their arguments to the module's
 own `main`, so each keeps its own parser and nothing is parsed twice. `context` is the one command
 with no `main` of its own: it wires the filesystem port here, calls `context_gauge.read_context`
-with `context_gauge.current_context` as its size reader, and prints the size and what could not be
-read. No counting, grouping, parsing or storing is done in this module.
+with `context_gauge.current_context` as its size reader, and prints the size, what could not be
+read and the coverage the reading observed. No counting, grouping, parsing or storing is done in
+this module.
 """
 
 from __future__ import annotations
@@ -15,7 +16,15 @@ import json
 import sys
 from pathlib import Path
 
-from ka_telemetry import context_gauge, flow_usage, receiver, run_usage, stream_usage, turn_on
+from ka_telemetry import (
+    context_gauge,
+    flow_usage,
+    receiver,
+    run_usage,
+    stream_usage,
+    transcript_notes,
+    turn_on,
+)
 
 _NETWORK_PROMISE = (
     "This tool sends no telemetry and makes no network call except the ones the job you "
@@ -100,7 +109,7 @@ def _context_parser() -> run_usage.CommandParser:
         help="path to a transcript file, named <session id>.jsonl",
     )
     parser.add_argument(
-        "--json", action="store_true", help="print the result as JSON instead of a line of text"
+        "--json", action="store_true", help="print the result as JSON instead of text"
     )
     return parser
 
@@ -127,7 +136,19 @@ _CONTEXT_NOT_OPENED = (
 )
 
 
-def _context_text(reading: context_gauge.ContextReading, transcript: str) -> str:
+_CONTEXT_FIGURES = (
+    "Transcripts read: {files_read}. Records read: {records_read}. "
+    "Unreadable lines: {unreadable_lines}."
+)
+_CONTEXT_FILE_READ = "ka-telemetry read {file} to its end, so no file was left unread."
+_CONTEXT_NOT_READ_FAILED = "Not read: {file} — ka-telemetry could not read it: {reason}."
+_CONTEXT_NOT_READ_NOTHING_THERE = (
+    "Not read: {file} — nothing was there when ka-telemetry went to read it. "
+    "Run this command again with the path to a transcript file."
+)
+
+
+def _context_first_line(reading: context_gauge.ContextReading, transcript: str) -> str:
     if reading.unreadable_transcripts:
         return _CONTEXT_NOT_OPENED.format(path=transcript)
     if reading.context_size is None:
@@ -139,6 +160,46 @@ def _context_text(reading: context_gauge.ContextReading, transcript: str) -> str
     elif reading.unreadable_lines > 1:
         line += _CONTEXT_LINES_SKIPPED_MANY.format(line_count=reading.unreadable_lines)
     return line
+
+
+def _context_statement(reading: context_gauge.ContextReading, transcript: str) -> list[str]:
+    """The three lines that follow the first: the figures, the file read or not read, and whether
+    everything was read. The file is named by `transcript`, the argument as typed."""
+    coverage = reading.file_coverage
+    lines = [
+        _CONTEXT_FIGURES.format(
+            files_read=coverage.files_read,
+            records_read=coverage.records_read,
+            unreadable_lines=reading.unreadable_lines,
+        )
+    ]
+    for unread in coverage.files_not_read:
+        if unread.reason == transcript_notes.NOTHING_THERE_REASON:
+            lines.append(_CONTEXT_NOT_READ_NOTHING_THERE.format(file=transcript))
+        else:
+            lines.append(_CONTEXT_NOT_READ_FAILED.format(file=transcript, reason=unread.reason))
+    if not coverage.files_not_read:
+        lines.append(_CONTEXT_FILE_READ.format(file=transcript))
+    everything_was_read = coverage.files_read == 1 and reading.unreadable_lines == 0
+    lines.append(transcript_notes.read_verdict_line(everything_was_read))
+    return lines
+
+
+def _context_text(reading: context_gauge.ContextReading, transcript: str) -> str:
+    lines = [_context_first_line(reading, transcript), *_context_statement(reading, transcript)]
+    return "\n".join(lines)
+
+
+def _context_coverage(reading: context_gauge.ContextReading, transcript: str) -> dict:
+    coverage = reading.file_coverage
+    return {
+        "files_read": coverage.files_read,
+        "records_read": coverage.records_read,
+        "files_not_read": [
+            {"file": transcript, "reason": unread.reason} for unread in coverage.files_not_read
+        ],
+        "unreadable_lines": reading.unreadable_lines,
+    }
 
 
 def _context(argv: list[str]) -> int:
@@ -155,6 +216,7 @@ def _context(argv: list[str]) -> int:
         }
         if reading.unreadable_transcripts:
             payload["unreadable_transcripts"] = reading.unreadable_transcripts
+        payload["coverage"] = _context_coverage(reading, args.transcript)
         print(json.dumps(payload, indent=2))
     else:
         print(_context_text(reading, args.transcript))

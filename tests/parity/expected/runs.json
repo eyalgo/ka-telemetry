@@ -8,7 +8,13 @@
     "unreadable_ids": [
       "6c7fc6fe-ddab-43bc-b93b-4d6fa28e81d2"
     ],
-    "dropped_no_session": 1
+    "dropped_no_session": 1,
+    "unreadable_directories": [],
+    "unreadable_lines": 0,
+    "files_read": 8,
+    "records_read": 85,
+    "files_not_read": [],
+    "listing_file": "tests/parity/agents.json"
   },
   "rows": [
     {

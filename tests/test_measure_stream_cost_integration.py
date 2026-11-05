@@ -621,7 +621,7 @@ class TestCheckoutStaysClean:
             assert self.status_of(clone) == "", mode
             assert list((tmp_path / mode).iterdir()) == [], mode
 
-    def test_a_successful_small_run_prints_two_lines_per_size(self, tmp_path):
+    def test_a_successful_small_run_prints_three_lines_per_size(self, tmp_path):
         clone = self.make_clone(tmp_path)
         script_in_clone = clone / "tools" / "measure_stream_cost.py"
         plan = {"mode": "success", "checkout": str(clone), "parent": str(tmp_path / "scratch"),
@@ -632,14 +632,20 @@ class TestCheckoutStaysClean:
 
         assert completed.returncode == 0, completed.stderr
         lines = completed.stdout.splitlines()
-        assert len(lines) == 4
-        assert [line.split(" ")[0] for line in lines] == ["agents", "check", "agents", "check"]
+        assert len(lines) == 6
+        assert [line.split(" ")[0] for line in lines] == ["agents", "check", "The"] * 2
+        assert all(line.startswith(f"{POINTER_READ}, on ") for line in lines[2::3])
 
 
 # ── Added by the code-integrity review: real children through the whole orchestration ──────────
 
 RESULT_LINE = re.compile(
     r"^(agents|check) on (\d+ (?:MB|GB)) of stream data: "
+    r"peak memory (\d+\.\d) MB, time (\d+\.\d) s$"
+)
+POINTER_READ = "The read of logs.jsonl by ka-telemetry runs and ka-telemetry steps"
+POINTER_RESULT_LINE = re.compile(
+    rf"^{re.escape(POINTER_READ)}, on (\d+ (?:MB|GB)) of stream data: "
     r"peak memory (\d+\.\d) MB, time (\d+\.\d) s$"
 )
 NEXT_STEP_AFTER_REPORT_FAILURE = (
@@ -675,7 +681,10 @@ class TestRealReportsThroughTheOrchestration:
 
         assert completed.returncode == 0, completed.stderr
         lines = completed.stdout.splitlines()
-        assert [RESULT_LINE.match(line) is not None for line in lines] == [True] * 4, lines
+        assert [
+            (RESULT_LINE.match(line) or POINTER_RESULT_LINE.match(line)) is not None
+            for line in lines
+        ] == [True] * 6, lines
         assert completed.stdout.endswith("\n")
 
     def test_report_standard_error_reaches_the_scripts_standard_error_above_the_failure(

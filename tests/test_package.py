@@ -260,12 +260,23 @@ def test_every_package_module_enumerated_from_disk_imports_only_stdlib_or_the_pa
 
 
 def test_the_two_stream_modules_never_import_each_other_or_the_transcript_readers():
-    for name in STREAM_MODULES:
-        imported = _package_modules_imported_by(PACKAGE_DIR / f"{name}.py")
-
-        assert imported <= {"stream_paths"}, (name, imported)
+    assert _package_modules_imported_by(PACKAGE_DIR / "receiver.py") <= {"stream_paths"}
+    # `stream_usage.py` reaches its private line-by-line reader through an import the guard reads,
+    # and that reader is the one package module besides `stream_paths` it may import (CP-702).
+    stream_usage_imports = _package_modules_imported_by(PACKAGE_DIR / "stream_usage.py")
+    assert stream_usage_imports <= {"stream_paths", "_stream_read"}, stream_usage_imports
+    assert "_stream_read" in stream_usage_imports
     assert _package_modules_imported_by(PACKAGE_DIR / "stream_paths.py") == set()
     assert {"receiver", "stream_usage"} <= _package_modules_imported_by(PACKAGE_DIR / "cli.py")
+
+
+def test_stream_usage_loads_no_package_module_by_name():
+    """CP-703: a by-name load is a dependency the import guard cannot read, whichever of the
+    standard library's two by-name loaders makes it."""
+    source = (PACKAGE_DIR / "stream_usage.py").read_text()
+
+    assert "import_module" not in source
+    assert "__import__" not in source
 
 
 def test_the_note_helper_imports_the_stream_reader_and_neither_transcript_reader():
@@ -273,6 +284,57 @@ def test_the_note_helper_imports_the_stream_reader_and_neither_transcript_reader
 
     assert imported <= {"stream_usage"}, imported
     assert not imported & {"run_usage", "flow_usage"}
+
+
+def _is_private(name: str) -> bool:
+    """A leading underscore, and not one of the interpreter's own `__dunder__` names."""
+    return name.startswith("_") and not (name.startswith("__") and name.endswith("__"))
+
+
+def _underscored_names_of_other_modules(source: str) -> list[str]:
+    """Every underscored name a module takes from, or reaches through, another object: a name
+    imported with a leading underscore, a module imported by an underscored path, and an attribute
+    with a leading underscore on anything but `self` and `cls`, however far down a chain of
+    attributes it sits (`reader.files._fold_outcome`). A module's own names, and the interpreter's
+    `__dunder__` names, are not another module's."""
+    found: list[str] = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.ImportFrom):
+            found += [a.name for a in node.names if _is_private(a.name)]
+            found += [part for part in (node.module or "").split(".") if _is_private(part)]
+        elif isinstance(node, ast.Import):
+            found += [part for a in node.names for part in a.name.split(".") if _is_private(part)]
+        elif isinstance(node, ast.Attribute):
+            own = isinstance(node.value, ast.Name) and node.value.id in {"self", "cls"}
+            if _is_private(node.attr) and not own:
+                found.append(node.attr)
+    return found
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("from ka_telemetry.stream_usage import _row_key", ["_row_key"]),
+        ("from ka_telemetry import _stream_read", ["_stream_read"]),
+        ("import ka_telemetry._stream_read as inner", ["_stream_read"]),
+        ("stream_usage._fold_outcome(path)", ["_fold_outcome"]),
+        ("reader.files._fold_outcome(path, fold)", ["_fold_outcome"]),
+        ("reader.files.inner._x.y", ["_x"]),
+        ("self._held.release(); cls._registry", []),
+        ("from ka_telemetry import stream_usage; stream_usage.Files()", []),
+        ("from __future__ import annotations; x.__class__.__name__; __version__ = 1", []),
+    ],
+)
+def test_the_underscore_check_sees_each_way_to_reach_another_modules_private_name(
+    source, expected
+):
+    assert _underscored_names_of_other_modules(source) == expected
+
+
+def test_the_note_helper_names_no_underscored_name_of_another_module():
+    source = (PACKAGE_DIR / "transcript_notes.py").read_text()
+
+    assert _underscored_names_of_other_modules(source) == []
 
 
 def test_neither_parity_tree_is_installed(installed: InstalledProduct):
@@ -482,7 +544,7 @@ APACHE_2_0_TITLE_LINES = 4  # lines holding "Apache License"
 APACHE_2_0_VERSION_LINES = 2  # lines holding "Version 2.0"
 LICENSE_EXPRESSION = "Apache-2.0"
 DESCRIPTION_SOURCES = ("transcripts", "telemetry stream")
-DISTRIBUTION_VERSION = "0.2.0"
+DISTRIBUTION_VERSION = "0.3.0"
 
 PYPROJECT_FILE = PRODUCT_ROOT / "pyproject.toml"
 

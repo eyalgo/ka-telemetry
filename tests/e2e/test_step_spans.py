@@ -10,7 +10,8 @@ user's own telemetry stream. Two fixtures carry the proof:
 
 Every expected figure is written out here as a number the transcripts give, measured by hand from
 each row's earliest and latest `timestamp`; none is derived with the production helper. The base
-product, `8788845`, is extracted from git for the one comparison that needs what it printed.
+product, `8788845`, is the `steps_base` baseline the tests hold, for the one comparison that
+needs what it printed.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from e2e.support import held_baseline, without_runs_statement, without_steps_statement
 
 from ka_telemetry.transcript_notes import SPAN_LINE
 
@@ -30,7 +32,6 @@ PATTERN = re.compile(r"first .*last .*response", re.IGNORECASE)
 PRODUCT_ROOT = Path(__file__).resolve().parent.parent.parent
 PARITY = PRODUCT_ROOT / "tests" / "parity"
 AGENTS_JSON = PARITY / "agents.json"
-BASE_COMMIT = "8788845"
 WORKFLOW = "wf_ec5e24de-808"
 KENSAI = "-home-user-work-demo"
 RUN_SESSION = "a839285c-263f-40a6-8801-71f49d00cc68"
@@ -85,7 +86,12 @@ def _command(world, *argv: str, pythonpath: Path = PRODUCT_ROOT):
 
 
 def _steps(world, projects: Path, *extra: str):
-    return _command(world, "steps", "--projects-root", str(projects), *extra)
+    """`steps` as these tests read it: what it printed before the coverage statement, which has
+    its own tests (`test_transcript_reports.py`)."""
+    done = _command(world, "steps", "--projects-root", str(projects), *extra)
+    return subprocess.CompletedProcess(
+        done.args, done.returncode, without_steps_statement(done.stdout), done.stderr
+    )
 
 
 def _usage(timestamp: str | None, *, response_id: str, tokens: int) -> str:
@@ -319,22 +325,17 @@ def test_runs_reference_outputs_match_first_last_response_pattern(world):
 
 @pytest.fixture(scope="module")
 def base_product(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """The product as `8788845` held it, extracted from git."""
-    exists = subprocess.run(
-        ["git", "-C", str(PRODUCT_ROOT), "cat-file", "-e", f"{BASE_COMMIT}^{{commit}}"],
-        capture_output=True,
-        check=False,
-    )
-    if exists.returncode != 0:
-        pytest.skip(f"the base commit {BASE_COMMIT} is not in this repository")
-    target = tmp_path_factory.mktemp("base-product")
-    archive = subprocess.run(
-        ["git", "-C", str(PRODUCT_ROOT), "archive", BASE_COMMIT, "ka_telemetry"],
-        capture_output=True,
-        check=True,
-    )
-    subprocess.run(["tar", "-x", "-C", str(target)], input=archive.stdout, check=True)
-    return target
+    """The product as `8788845` held it: the `steps_base` baseline, copied to a directory to put on
+    `PYTHONPATH`."""
+    return held_baseline("steps_base", tmp_path_factory.mktemp("base-product"))
+
+
+def _without_context_coverage(text: str) -> str:
+    """`context` output with its coverage taken out and nothing else changed: the text form's
+    lines after the first, or the JSON form's `coverage` member and the comma before it."""
+    if text.startswith("{"):
+        return re.sub(r',\n  "coverage": \{.*?\n  \}(?=\n\})', "", text, flags=re.DOTALL)
+    return text.splitlines(keepends=True)[0]
 
 
 def test_reference_runs_runs_json_and_context_are_byte_identical_to_product_8788845(
@@ -351,15 +352,20 @@ def test_reference_runs_runs_json_and_context_are_byte_identical_to_product_8788
         now = _command(world, *argv)
         then = _command(world, *argv, pythonpath=base_product)
 
-        # `context` is byte-identical; `runs` differs only by the added statement.
-        shown = _without_statement(now.stdout) if argv[0] == "runs" else now.stdout
+        # `runs` differs only by the added statements: what its time covers, and its coverage.
+        # `context` differs only by its coverage: the lines after its first line in text, the
+        # `coverage` member in JSON.
+        if argv[0] == "runs":
+            shown = _without_statement(without_runs_statement(now.stdout))
+        else:
+            shown = _without_context_coverage(now.stdout)
         assert (now.returncode, shown, now.stderr) == (
             then.returncode,
             then.stdout,
             then.stderr,
         ), argv
         assert now.returncode == 0 and now.stdout, argv
-        assert (now.stdout != shown) == (argv[0] == "runs"), argv
+        assert now.stdout != shown, argv
 
 
 def test_the_base_product_prints_no_span_on_the_reference_set(world, base_product):
@@ -387,6 +393,9 @@ def test_steps_on_the_reference_set_differs_from_the_base_only_by_spans_and_the_
         then = _command(world, *argv, pythonpath=base_product)
 
         assert now.returncode == then.returncode == 0 and now.stderr == then.stderr == ""
-        assert _without_spans(_without_statement(now.stdout)) == then.stdout, extra
+        assert _without_spans(
+            _without_statement(without_steps_statement(now.stdout))
+        ) == then.stdout, extra
         assert now.stdout.count(SPAN_LINE) == 1, extra
         assert _without_statement(now.stdout) != now.stdout, extra
+        assert without_steps_statement(now.stdout) != now.stdout, extra

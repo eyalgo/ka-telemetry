@@ -22,13 +22,42 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
-from e2e.support import api_request_body
+from e2e.support import api_request_body, without_steps_statement
 from test_transcript_notes import FakeStreamFiles
 
 from ka_telemetry import flow_usage, run_usage, stream_usage, transcript_notes
 
 NO_COST = "This report carries no cost, because ka-telemetry never computes a cost from tokens."
 SPAN = transcript_notes.SPAN_LINE
+# The words the coverage statement adds to the report, as `change_text.md` gives them.
+COMPLETE_READ = "Everything the figures above come from was read, with no line unreadable."
+PARTIAL_READ = "The figures above leave out what this report could not read."
+STREAM_NOTHING_THERE = (
+    "To point at the per-agent report for each session that sent telemetry, ka-telemetry "
+    "looked for ~/.ka-telemetry/logs.jsonl, and nothing was there."
+)
+# The five unreadable counts every run's `coverage` carries, in their fixed order.
+UNREADABLE_COUNTS = (
+    "unreadable_lines",
+    "unreadable_journal_lines",
+    "unreadable_meta_files",
+    "unreadable_agent_transcripts",
+    "unreadable_journal_files",
+)
+NO_FILES = {"files_read": 0, "records_read": 0, "files_not_read": []}
+
+
+def _figures_line(files, records, lines=0, journal_lines=0):
+    return (
+        f"Files read (journals, agent transcripts and meta files): {files}. "
+        f"Records read: {records}. Unreadable lines: {lines} in agent transcripts and "
+        f"{journal_lines} in journals."
+    )
+
+
+def _counts(**given):
+    """The five unreadable counts, each zero unless given."""
+    return {name: given.get(name, 0) for name in UNREADABLE_COUNTS}
 
 
 def _pointer(session_id):
@@ -721,7 +750,7 @@ def test_render_with_no_runs_at_all_says_so_rather_than_an_empty_table():
 
 class TestCompositionRoot:
     def test_no_module_level_name_holds_the_expanded_projects_root(self):
-        default_root = Path.home() / ".claude" / "projects"
+        default_root = Path.home() / ".claude" / "projects"  # test-isolation: allowed — HOME is a temporary folder here (autouse `_empty_home`)
         holders = [
             name
             for name, value in vars(flow_usage).items()
@@ -731,7 +760,7 @@ class TestCompositionRoot:
 
     def test_build_reader_resolves_the_default_projects_root(self):
         reader = flow_usage.build_reader()
-        assert reader.projects_root == Path.home() / ".claude" / "projects"
+        assert reader.projects_root == Path.home() / ".claude" / "projects"  # test-isolation: allowed — HOME is a temporary folder here (autouse `_empty_home`)
         assert isinstance(reader.files, flow_usage.Files)
 
     def test_build_reader_honors_an_explicit_projects_root(self, tmp_path):
@@ -846,7 +875,10 @@ def _mixed_run(tmp_path: Path) -> flow_usage.FlowRun:
 
 
 def test_missing_projects_root_and_empty_tree_read_no_workflow_runs(tmp_path, capsys):
-    expected = FALLBACK_LINE + "\n" + SPAN + "\n\nNo workflow runs read.\n" + NO_COST + "\n"
+    expected = (
+        FALLBACK_LINE + "\n" + SPAN + "\n\nNo workflow runs read.\n" + NO_COST + "\n"
+        + _figures_line(0, 0) + "\n" + COMPLETE_READ + "\n"
+    )
 
     assert flow_usage.main(["--projects-root", str(tmp_path / "absent")]) == 0
     assert capsys.readouterr().out == expected
@@ -1010,7 +1042,7 @@ def test_json_shape_has_fallback_and_runs(tmp_path, capsys):
     assert out.startswith('{\n  "fallback": ')
     assert out.endswith("}\n") and not out.endswith("\n\n")
     payload = json.loads(out)
-    assert list(payload) == ["fallback", "span", "runs"]
+    assert list(payload) == ["fallback", "span", "runs", "unreadable_directories", "coverage"]
     assert payload["fallback"] == FALLBACK_LINE
     assert payload["span"] == SPAN
     (run,) = payload["runs"]
@@ -1020,6 +1052,10 @@ def test_json_shape_has_fallback_and_runs(tmp_path, capsys):
         "without_step",
         "started_no_result",
         "files_with_no_journal_entry",
+        *UNREADABLE_COUNTS,
+        "files_read",
+        "records_read",
+        "files_not_read",
     ]
     producer, auditor, explore, unknown = run["rows"]
     assert list(producer) == [
@@ -1071,6 +1107,13 @@ def test_table_text_and_trailing_newline_match_the_spec_exactly(tmp_path, capsys
         "    span=0s\n"
         "    claude-sonnet-5: input=8 output=9 cache_read=0 cache_write_1h=0 cache_write_5m=0\n"
         + NO_COST
+        + "\n"
+        # the journal's 8 records, 4 transcripts of 1 record each, 3 meta files and the journal
+        + _figures_line(files=1 + 3 + 4, records=8 + 4)
+        + "\n"
+        + COMPLETE_READ
+        + "\n"
+        + STREAM_NOTHING_THERE
         + "\n"
     )
 
@@ -1305,11 +1348,17 @@ def _workflows(tmp_path, *pairs):
         _make_workflow_run(tmp_path, "slug-a", session_id, wf_id)
 
 
-def _steps(tmp_path, capsys, *extra):
+def _steps_whole(tmp_path, capsys, *extra):
     status = flow_usage.main(["--projects-root", str(tmp_path), *extra])
     captured = capsys.readouterr()
     assert (status, captured.err) == (0, "")
     return captured.out
+
+
+def _steps(tmp_path, capsys, *extra):
+    """What `steps` printed without its coverage statement: the report as it was, for the tests
+    that hold the lines it already had. The statement is read whole through `_steps_whole`."""
+    return without_steps_statement(_steps_whole(tmp_path, capsys, *extra))
 
 
 def _count_no_cost(text):
@@ -1456,7 +1505,7 @@ def test_build_reader_wires_the_stream_reader_for_the_default_directory():
     reader = flow_usage.build_reader()
 
     assert isinstance(reader.notes_reader, stream_usage.Reader)
-    assert reader.notes_reader.directory == Path(os.environ["HOME"]) / ".ka-telemetry"
+    assert reader.notes_reader.directory == Path(os.environ["HOME"]) / ".ka-telemetry"  # test-isolation: allowed — HOME is a temporary folder here (autouse `_empty_home`)
 
 
 def test_render_given_matched_sessions_ends_with_the_block():
@@ -1466,10 +1515,12 @@ def test_render_given_matched_sessions_ends_with_the_block():
         orphan_agent_files=(),
     )
 
-    lines = flow_usage.render([run], matched_sessions=("sid-1", "sid-9")).splitlines()
+    lines = without_steps_statement(
+        flow_usage.render([run], matched_sessions=("sid-1", "sid-9"))
+    ).splitlines()
 
     assert lines[-3:] == [NO_COST, _pointer("sid-1"), _pointer("sid-9")]
-    assert flow_usage.render([run]).splitlines()[-1] == NO_COST
+    assert without_steps_statement(flow_usage.render([run])).splitlines()[-1] == NO_COST
 
 
 def test_steps_json_form_has_no_cost_word_no_note_member_and_does_no_stream_read(
@@ -1484,14 +1535,16 @@ def test_steps_json_form_has_no_cost_word_no_note_member_and_does_no_stream_read
         return original(self, path)
 
     monkeypatch.setattr(stream_usage.Files, "read_outcome", spy)
-    empty_json = _steps(tmp_path, capsys, "--json")
+    empty_json = _steps_whole(tmp_path, capsys, "--json")
     monkeypatch.setenv("HOME", str(_stream_home(tmp_path, "sid-1")))
-    matched_json = _steps(tmp_path, capsys, "--json")
+    matched_json = _steps_whole(tmp_path, capsys, "--json")
 
     assert reads == []
     assert matched_json == empty_json
     assert "cost" not in matched_json.lower()
-    assert set(json.loads(matched_json)) == {"fallback", "span", "runs"}
+    assert set(json.loads(matched_json)) == {
+        "fallback", "span", "runs", "unreadable_directories", "coverage",
+    }
 
 
 def _run_with_bad_lines(tmp_path, count):
@@ -1546,18 +1599,22 @@ def test_the_count_is_over_each_workflows_own_agent_transcripts(tmp_path, capsys
     assert "unreadable" not in coverage_lines[0]
 
 
-def test_json_workflow_coverage_gains_unreadable_lines_only_when_positive(tmp_path, capsys):
+def test_json_workflow_coverage_always_carries_unreadable_lines_and_it_rises_with_the_count(
+    tmp_path, capsys
+):
     _run_with_bad_lines(tmp_path / "none", 0)
     _run_with_bad_lines(tmp_path / "one", 1)
     _run_with_bad_lines(tmp_path / "three", 3)
 
-    at_zero = json.loads(_steps(tmp_path / "none", capsys, "--json"))["runs"][0]
-    at_one = json.loads(_steps(tmp_path / "one", capsys, "--json"))["runs"][0]
-    at_three = json.loads(_steps(tmp_path / "three", capsys, "--json"))["runs"][0]
+    at_zero = json.loads(_steps_whole(tmp_path / "none", capsys, "--json"))["runs"][0]
+    at_one = json.loads(_steps_whole(tmp_path / "one", capsys, "--json"))["runs"][0]
+    at_three = json.loads(_steps_whole(tmp_path / "three", capsys, "--json"))["runs"][0]
 
     assert list(at_zero["coverage"]) == [
         "with_step", "without_step", "started_no_result", "files_with_no_journal_entry",
+        *UNREADABLE_COUNTS, "files_read", "records_read", "files_not_read",
     ]
+    assert at_zero["coverage"]["unreadable_lines"] == 0
     assert at_one["coverage"] == {**at_zero["coverage"], "unreadable_lines": 1}
     assert at_three["coverage"]["unreadable_lines"] == 3
     assert at_one["rows"] == at_zero["rows"] == at_three["rows"]
@@ -2262,7 +2319,7 @@ def test_the_helper_reading_has_the_figures_it_promises():
     ) == (2, 3, 1, 2)
 
 
-def test_a_clean_run_coverage_text_and_json_are_unchanged():
+def test_a_clean_run_coverage_text_is_unchanged_and_its_json_states_every_count():
     reading = _reading()
 
     assert _coverage_text(reading) == CLEAN_COVERAGE
@@ -2271,6 +2328,8 @@ def test_a_clean_run_coverage_text_and_json_are_unchanged():
         "without_step": 1,
         "started_no_result": 1,
         "files_with_no_journal_entry": 3,
+        **_counts(),
+        **NO_FILES,
     }
 
 
@@ -2347,19 +2406,20 @@ def test_two_counts_read_as_the_spec_example():
     )
 
 
-def test_a_zero_count_adds_no_clause_and_no_json_member():
+def test_a_zero_count_adds_no_clause_and_its_json_member_is_zero():
     reading = _reading(journal=1)
 
     assert _coverage_text(reading).count(" — ") == 1
     assert "meta" not in _coverage_text(reading) and "transcript" not in _coverage_text(reading)
     members = _coverage_members(reading)
     assert members["unreadable_journal_lines"] == 1
-    assert not {"unreadable_lines", "unreadable_meta_files", "unreadable_agent_transcripts"} & set(
-        members
-    )
+    assert [
+        members[name]
+        for name in ("unreadable_lines", "unreadable_meta_files", "unreadable_agent_transcripts")
+    ] == [0, 0, 0]
 
 
-def test_json_members_are_present_only_when_positive_and_nothing_else_is_added():
+def test_json_members_are_always_present_and_nothing_else_is_added():
     members = _coverage_members(_reading(lines=2, journal=3, meta=1, transcripts=4))
 
     assert members == {
@@ -2371,6 +2431,8 @@ def test_json_members_are_present_only_when_positive_and_nothing_else_is_added()
         "unreadable_journal_lines": 3,
         "unreadable_meta_files": 1,
         "unreadable_agent_transcripts": 4,
+        "unreadable_journal_files": 0,
+        **NO_FILES,
     }
 
 
@@ -2600,16 +2662,20 @@ def _with_journal_file(reading: flow_usage.RunReading) -> flow_usage.RunReading:
     return dataclasses.replace(reading, unreadable_journal_files=1)
 
 
-def test_zero_journal_file_count_leaves_text_and_json_unchanged():
+def test_zero_journal_file_count_leaves_the_text_unchanged_and_the_json_member_is_zero():
     reading = dataclasses.replace(_reading(), unreadable_journal_files=0)
 
     assert _coverage_text(reading) == CLEAN_COVERAGE
-    assert set(_coverage_members(reading)) == {
+    members = _coverage_members(reading)
+    assert set(members) == {
         "with_step",
         "without_step",
         "started_no_result",
         "files_with_no_journal_entry",
+        *UNREADABLE_COUNTS,
+        *NO_FILES,
     }
+    assert members["unreadable_journal_files"] == 0
 
 
 def test_the_journal_file_clause_is_worded_as_change_text_gives_it():
@@ -2692,7 +2758,7 @@ def test_neighbouring_readable_workflow_is_read_independently(tmp_path):
     both_json = flow_usage.render_json([failed, neighbour])
     alone_json = flow_usage.render_json([neighbour])
     assert _json_run(both_json, "wf_readable") == _json_run(alone_json, "wf_readable")
-    assert "unreadable_journal_files" not in _json_run(both_json, "wf_readable")["coverage"]
+    assert _json_run(both_json, "wf_readable")["coverage"]["unreadable_journal_files"] == 0
     assert _json_run(both_json, "wf_failed")["coverage"]["unreadable_journal_files"] == 1
 
     failed_section = _run_section(both, "wf_failed")
@@ -3222,8 +3288,11 @@ def test_render_with_default_directories_is_byte_identical_to_baseline(tmp_path)
     assert flow_usage.render_json(runs, unreadable_directories=()) == flow_usage.render_json(runs)
     assert flow_usage.render([]) == (
         FALLBACK_LINE + "\n" + SPAN + "\n\nNo workflow runs read.\n" + NO_COST + "\n"
+        + _figures_line(0, 0) + "\n" + COMPLETE_READ + "\n"
     )
-    assert set(json.loads(flow_usage.render_json(runs))) == {"fallback", "span", "runs"}
+    assert set(json.loads(flow_usage.render_json(runs))) == {
+        "fallback", "span", "runs", "unreadable_directories", "coverage",
+    }
 
 
 def test_supplied_directories_suppress_the_empty_state_only_when_non_empty():
@@ -3253,7 +3322,7 @@ def test_directory_lines_follow_all_workflow_sections_and_precede_the_note_block
     assert not any("could not be looked in" in line for line in lines[:first])
 
 
-def test_json_unreadable_directories_is_top_level_and_absent_when_empty(tmp_path):
+def test_json_unreadable_directories_is_top_level_and_an_empty_list_when_there_is_none(tmp_path):
     runs = _read_two_runs(tmp_path)
 
     absent = json.loads(flow_usage.render_json(runs, unreadable_directories=()))
@@ -3261,8 +3330,8 @@ def test_json_unreadable_directories_is_top_level_and_absent_when_empty(tmp_path
         flow_usage.render_json(runs, unreadable_directories=_failures("root", "root/a"))
     )
 
-    assert "unreadable_directories" not in absent
-    assert list(present)[:3] == ["fallback", "span", "runs"]
+    assert absent["unreadable_directories"] == []
+    assert list(present) == ["fallback", "span", "runs", "unreadable_directories", "coverage"]
     assert present["unreadable_directories"] == [
         {"directory": "root", "reason": "could not be looked in"},
         {"directory": "root/a", "reason": "could not be looked in"},
@@ -3738,12 +3807,14 @@ def test_render_without_new_failures_keeps_discovery_order_and_bytes():
     ]
     assert lines[3].startswith("wf_b ")
     assert f"/ 0 {FOURTH_FIGURE}" in flow_usage.render(runs)
-    assert "unreadable_directories" not in json.loads(flow_usage.render_json(runs))
+    assert json.loads(flow_usage.render_json(runs))["unreadable_directories"] == []
     assert json.loads(flow_usage.render_json(runs))["runs"][0]["coverage"] == {
         "with_step": 0,
         "without_step": 0,
         "started_no_result": 0,
         "files_with_no_journal_entry": 0,
+        **_counts(),
+        **NO_FILES,
     }
 
 
@@ -4695,7 +4766,9 @@ def test_steps_statement_is_present_in_empty_and_diagnostic_reports(tmp_path, ca
     text = flow_usage.render([run]).splitlines()
     document = json.loads(flow_usage.render_json([run]))
 
-    assert text[1] == SPAN and text.count(SPAN) == 1 and text[-1] == NO_COST
+    # the report ends with the coverage statement, whose last line says whether all was read
+    assert text[1] == SPAN and text.count(SPAN) == 1 and NO_COST in text
+    assert text[-1] == (COMPLETE_READ if case == "no-agents" else PARTIAL_READ)
     assert list(document)[:3] == ["fallback", "span", "runs"] and document["span"] == SPAN
 
 
@@ -5141,5 +5214,501 @@ def test_steps_reference_outputs_are_byte_identical(capsys):
     parity = Path(__file__).parent / "parity"
 
     for extra, stored in (((), "steps.txt"), (("--json",), "steps.json")):
-        out = _steps(parity / "projects", capsys, *extra)
+        out = _steps_whole(parity / "projects", capsys, *extra)
         assert out == (parity / "expected" / stored).read_text()
+
+
+# ── The files a workflow run read, and the whole report's fold of them ──────
+
+NOT_THERE = transcript_notes.NOTHING_THERE_REASON
+UNUSABLE = transcript_notes.CONTENT_UNUSABLE_REASON
+STEP_Z = {"step": "step-z", "status": "ok", "artifact": "z.md"}
+
+
+def _coverage_run(root, wf_id, journal, transcripts=None, metas=None):
+    """A workflow run on disk whose meta files are written as given text, so one can be unusable."""
+    run_dir = _make_workflow_run(root, "slug-a", f"sid-{wf_id}", wf_id)
+    (run_dir / "journal.jsonl").write_text("\n".join(journal))
+    for agent_id, lines in (transcripts or {}).items():
+        _write_agent_transcript(run_dir, agent_id, lines)
+    for agent_id, text in (metas or {}).items():
+        _write_meta(run_dir, agent_id, text)
+    return flow_usage.FlowRun(
+        wf_id=wf_id, session_id=f"sid-{wf_id}", slug="slug-a", run_dir=run_dir
+    )
+
+
+def _read_with_files(flow_run):
+    return flow_usage.read_run(flow_run, flow_usage.Files())
+
+
+def _not_read(path, reason):
+    return run_usage.FileNotRead(str(path), reason)
+
+
+ONE_AGENT_JOURNAL = [_started("a1"), _result("a1", PRODUCED_STEP)]
+
+
+def test_a_journal_named_agent_transcript_that_is_not_there_is_a_named_failure(tmp_path):
+    flow_run = _coverage_run(tmp_path, "wf_a", ONE_AGENT_JOURNAL)
+
+    run = _read_with_files(flow_run)
+
+    assert run.file_coverage == run_usage.FileCoverage(
+        files_read=1,
+        records_read=2,
+        files_not_read=(_not_read(flow_run.run_dir / "agent-a1.jsonl", NOT_THERE),),
+    )
+
+
+@pytest.mark.parametrize("text", ["{not json", "[1]", json.dumps({"agentType": 5})])
+def test_an_unusable_meta_file_is_named_and_counts_as_neither_a_file_nor_a_record(
+    tmp_path, text
+):
+    flow_run = _coverage_run(
+        tmp_path, "wf_a", ONE_AGENT_JOURNAL, transcripts={"a1": [_usage_line()]}, metas={"a1": text}
+    )
+    meta_path = flow_run.run_dir / "agent-a1.meta.json"
+    failure = (_not_read(meta_path, UNUSABLE),)
+
+    run = _read_with_files(flow_run)
+
+    assert flow_usage.agent_meta(flow_run.run_dir, "a1", flow_usage.Files()).file_coverage == (
+        run_usage.FileCoverage(files_not_read=failure)
+    )
+    assert run.file_coverage == run_usage.FileCoverage(
+        files_read=2, records_read=3, files_not_read=failure
+    )
+
+
+def test_an_unopenable_meta_file_names_the_operating_systems_reason(tmp_path):
+    flow_run = _coverage_run(tmp_path, "wf_a", ONE_AGENT_JOURNAL, transcripts={"a1": []})
+    (flow_run.run_dir / "agent-a1.meta.json").mkdir()
+
+    meta = flow_usage.agent_meta(flow_run.run_dir, "a1", flow_usage.Files())
+
+    assert meta.file_coverage == run_usage.FileCoverage(
+        files_not_read=(_not_read(flow_run.run_dir / "agent-a1.meta.json", "Is a directory"),)
+    )
+
+
+def test_an_absent_meta_file_contributes_neither_a_file_nor_a_failure(tmp_path):
+    files = flow_usage.Files()
+    _write_meta(tmp_path, "a2", "{}")
+
+    absent = flow_usage.agent_meta(tmp_path, "a1", files)
+    accepted = flow_usage.agent_meta(tmp_path, "a2", files)
+
+    assert absent.file_coverage == run_usage.FileCoverage()
+    assert accepted.file_coverage == run_usage.FileCoverage(files_read=1, records_read=0)
+
+
+@pytest.mark.parametrize(
+    ("lines", "records"),
+    [
+        ([], 0),
+        (["not json", '"x"'], 0),
+        ([_usage_line(), "not json", '"x"', json.dumps({"type": "user"})], 2),
+    ],
+    ids=["empty", "all-rejected", "some-accepted"],
+)
+def test_an_empty_or_all_rejected_agent_transcript_still_counts_as_one_file(
+    tmp_path, lines, records
+):
+    flow_run = _coverage_run(tmp_path, "wf_a", ONE_AGENT_JOURNAL, transcripts={"a1": lines})
+
+    run = _read_with_files(flow_run)
+
+    assert run.file_coverage == run_usage.FileCoverage(files_read=2, records_read=2 + records)
+    assert run.agents[0].file_coverage == run_usage.FileCoverage(
+        files_read=1, records_read=records
+    )
+
+
+NOTE = json.dumps({"type": "note"})
+
+
+@pytest.mark.parametrize(
+    ("journal", "expected", "rejected"),
+    [
+        (None, run_usage.FileCoverage(), 0),
+        ("", run_usage.FileCoverage(files_read=1), 0),
+        ('not json\n"x"\n', run_usage.FileCoverage(files_read=1), 2),
+        (NOTE, run_usage.FileCoverage(files_read=1, records_read=1), 0),
+        (
+            "\n".join([NOTE, json.dumps({"type": "note", "agentId": None}), "", "   ", "not json"]),
+            run_usage.FileCoverage(files_read=1, records_read=2),
+            1,
+        ),
+    ],
+    ids=["absent", "empty", "all-rejected", "agentless-valid", "records-less-rejected"],
+)
+def test_journal_matrix_absent_empty_all_rejected_agentless_valid_and_unreadable(
+    tmp_path, journal, expected, rejected
+):
+    flow_run = _coverage_run(tmp_path, "wf_a", [])
+    journal_path = flow_run.run_dir / "journal.jsonl"
+    if journal is None:
+        journal_path.unlink()
+    else:
+        journal_path.write_text(journal)
+
+    run = _read_with_files(flow_run)
+
+    assert run.file_coverage == expected
+    assert run.unreadable_journal_lines == rejected
+
+
+def test_an_unopenable_journal_is_one_named_failure_with_no_agent_reads(tmp_path):
+    flow_run = _coverage_run(
+        tmp_path, "wf_a", ONE_AGENT_JOURNAL, transcripts={"a1": [_usage_line()]}
+    )
+    journal_path = flow_run.run_dir / "journal.jsonl"
+    journal_path.unlink()
+    journal_path.mkdir()
+    files = _RecordingFiles()
+
+    run = flow_usage.read_run(flow_run, files)
+
+    assert run.file_coverage == run_usage.FileCoverage(
+        files_not_read=(_not_read(journal_path, "Is a directory"),)
+    )
+    assert run.unreadable_journal_files == 1
+    assert files.agent_files_reached == []
+
+
+def test_journal_lines_and_transcript_lines_stay_in_their_own_counts(tmp_path):
+    flow_run = _coverage_run(
+        tmp_path,
+        "wf_a",
+        [*ONE_AGENT_JOURNAL, "bad one", "bad two"],
+        transcripts={"a1": [_usage_line(), "x1", "x2", "x3"]},
+    )
+
+    run = _read_with_files(flow_run)
+    counted = flow_usage.coverage(run)
+
+    assert (counted.unreadable_lines, counted.unreadable_journal_lines) == (3, 2)
+    assert run.file_coverage == run_usage.FileCoverage(files_read=2, records_read=2 + 1)
+
+
+def test_orphan_agent_transcripts_are_not_opened_and_not_counted_as_files_read(tmp_path):
+    flow_run = _coverage_run(
+        tmp_path,
+        "wf_a",
+        ONE_AGENT_JOURNAL,
+        transcripts={"a1": [_usage_line()], "z9": [_usage_line()]},
+    )
+    files = _TranscriptReadLog()
+
+    run = flow_usage.read_run(flow_run, files)
+
+    assert files.reads == ["agent-a1.jsonl"]
+    assert run.orphan_agent_files == ("z9",)
+    assert run.file_coverage == run_usage.FileCoverage(files_read=2, records_read=3)
+
+
+def test_an_agent_reading_combines_its_meta_file_with_its_transcript(tmp_path):
+    flow_run = _coverage_run(
+        tmp_path,
+        "wf_a",
+        ONE_AGENT_JOURNAL,
+        transcripts={"a1": [_usage_line(), "not json"]},
+        metas={"a1": json.dumps({"agentType": "developer"})},
+    )
+
+    run = _read_with_files(flow_run)
+
+    assert run.agents[0].file_coverage == run_usage.FileCoverage(files_read=2, records_read=1)
+    assert run.file_coverage == run_usage.FileCoverage(files_read=3, records_read=3)
+
+
+def test_the_transcript_port_publishes_how_each_read_ended_and_keeps_its_return_shape(tmp_path):
+    files = flow_usage.Files()
+    readable = tmp_path / "agent-a.jsonl"
+    readable.write_text("one\ntwo\n")
+    unopenable = tmp_path / "agent-b.jsonl"
+    unopenable.mkdir()
+
+    with run_usage.observe_transcript_reads() as observed:
+        lines = files.read_lines(readable)
+        missing = files.read_lines(tmp_path / "agent-c.jsonl")
+        failed = files.read_lines(unopenable)
+
+    assert (lines, missing, failed) == (["one", "two"], None, None)
+    assert [(o.lines, o.missing, o.reason) for o in observed] == [
+        (("one", "two"), False, None),
+        (None, True, None),
+        (None, False, "Is a directory"),
+    ]
+
+
+def _ordered_failures_run(root):
+    """Agents a, b and c, sorted by id; a and c share one step and b has another, so the rows
+    print a, c, b. a and b have unusable meta files and none has a transcript."""
+    journal = [
+        _started("a"), _result("a", STEP_X),
+        _started("b"), _result("b", STEP_Y),
+        _started("c"), _result("c", STEP_X),
+    ]
+    return _coverage_run(root, "wf_x", journal, metas={"a": "{not json", "b": "[1]"})
+
+
+def _later_failure_run(root):
+    return _coverage_run(root, "wf_y", [_started("d"), _result("d", STEP_Z)])
+
+
+def _ordered_failures(run_dir_x, run_dir_y):
+    return [
+        _not_read(run_dir_x / "agent-a.meta.json", UNUSABLE),
+        _not_read(run_dir_x / "agent-b.meta.json", UNUSABLE),
+        _not_read(run_dir_x / "agent-a.jsonl", NOT_THERE),
+        _not_read(run_dir_x / "agent-c.jsonl", NOT_THERE),
+        _not_read(run_dir_x / "agent-b.jsonl", NOT_THERE),
+        _not_read(run_dir_y / "agent-d.jsonl", NOT_THERE),
+    ]
+
+
+def test_report_coverage_concatenates_file_failures_in_shown_run_order(tmp_path):
+    first, second = _ordered_failures_run(tmp_path), _later_failure_run(tmp_path)
+    expected = _ordered_failures(first.run_dir, second.run_dir)
+    files = flow_usage.Files()
+
+    readings = flow_usage.read_selected_runs([first, second], files)
+    reversed_readings = flow_usage.read_selected_runs([second, first], files)
+
+    assert list(readings[0].file_coverage.files_not_read) == expected[:5]
+    assert list(flow_usage.report_coverage(readings).file_coverage.files_not_read) == expected
+    assert list(flow_usage.report_coverage(reversed_readings).file_coverage.files_not_read) == [
+        expected[5],
+        *expected[:5],
+    ]
+
+
+def test_report_coverage_sums_every_count_over_the_workflows_shown(tmp_path):
+    first = _coverage_run(
+        tmp_path,
+        "wf_a",
+        [*ONE_AGENT_JOURNAL, "bad"],
+        transcripts={"a1": [_usage_line(), "bad", "bad"]},
+        metas={"a1": "{}"},
+    )
+    second = _coverage_run(
+        tmp_path,
+        "wf_b",
+        [_started("b1"), _result("b1", STEP_X), _started("b2"), _result("b2", STEP_Y)],
+        transcripts={"b2": [_usage_line()]},
+        metas={"b1": "{not json"},
+    )
+    third = _coverage_run(tmp_path, "wf_c", ONE_AGENT_JOURNAL)
+    (third.run_dir / "journal.jsonl").unlink()
+    (third.run_dir / "journal.jsonl").mkdir()
+
+    folded = flow_usage.report_coverage(
+        flow_usage.read_selected_runs([first, second, third], flow_usage.Files())
+    )
+
+    assert folded.file_coverage.files_read == 3 + 2
+    assert folded.file_coverage.records_read == 3 + 5
+    assert folded.file_coverage.files_not_read == (
+        _not_read(second.run_dir / "agent-b1.meta.json", UNUSABLE),
+        _not_read(second.run_dir / "agent-b1.jsonl", NOT_THERE),
+        _not_read(third.run_dir / "journal.jsonl", "Is a directory"),
+    )
+    assert (
+        folded.unreadable_lines,
+        folded.unreadable_journal_lines,
+        folded.unreadable_meta_files,
+        folded.unreadable_agent_transcripts,
+        folded.unreadable_journal_files,
+    ) == (2, 1, 1, 1, 1)
+
+
+def test_report_coverage_under_wf_counts_only_the_selected_workflow(tmp_path):
+    first = _coverage_run(tmp_path, "wf_a", ONE_AGENT_JOURNAL, transcripts={"a1": [_usage_line()]})
+    other = _coverage_run(tmp_path, "wf_b", ONE_AGENT_JOURNAL, transcripts={"a1": ["bad"]})
+
+    class JournalLog(flow_usage.Files):
+        def __init__(self):
+            self.journals = []
+
+        def read_journal_text(self, path):
+            self.journals.append(path)
+            return super().read_journal_text(path)
+
+    files = JournalLog()
+    selected = [run for run in flow_usage.flow_runs(tmp_path, files) if run.wf_id == "wf_a"]
+    files.journals.clear()
+
+    folded = flow_usage.report_coverage(flow_usage.read_selected_runs(selected, files))
+
+    assert files.journals == [first.run_dir / "journal.jsonl"]
+    assert other.run_dir / "journal.jsonl" not in files.journals
+    assert folded.file_coverage == run_usage.FileCoverage(files_read=2, records_read=3)
+    assert folded.unreadable_lines == 0
+
+
+def test_report_coverage_is_all_zero_and_empty_with_no_runs():
+    folded = flow_usage.report_coverage(())
+
+    assert folded == flow_usage.ReportCoverage(file_coverage=run_usage.FileCoverage())
+    assert [f.name for f in dataclasses.fields(flow_usage.ReportCoverage)] == [
+        "file_coverage",
+        "unreadable_lines",
+        "unreadable_journal_lines",
+        "unreadable_meta_files",
+        "unreadable_agent_transcripts",
+        "unreadable_journal_files",
+    ]
+    assert dataclasses.astuple(folded)[1:] == (0, 0, 0, 0, 0)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        folded.unreadable_lines = 1  # type: ignore[misc]
+
+
+def test_each_invocation_starts_with_empty_file_coverage(tmp_path):
+    flow_run = _coverage_run(
+        tmp_path, "wf_a", ONE_AGENT_JOURNAL, transcripts={"a1": [_usage_line()]}
+    )
+    files = flow_usage.Files()
+    reader = flow_usage.Reader(files=files, projects_root=tmp_path)
+
+    first = flow_usage.read_run(flow_run, files)
+    second = flow_usage.read_run(flow_run, files)
+    stepped = [flow_usage.read_steps(reader) for _ in range(2)]
+
+    assert first.file_coverage == second.file_coverage
+    assert first.file_coverage == run_usage.FileCoverage(files_read=2, records_read=3)
+    stepped_coverage = [read.runs[0].file_coverage for read in stepped]
+    assert stepped_coverage[0] == stepped_coverage[1] == first.file_coverage
+
+
+def test_a_hand_built_run_reading_reports_only_the_data_it_was_given(tmp_path):
+    flow_run = flow_usage.FlowRun(
+        wf_id="wf_h", session_id="sid", slug="slug", run_dir=tmp_path / "nowhere"
+    )
+    given = run_usage.FileCoverage(
+        files_read=4, records_read=9, files_not_read=(_not_read("p", "r"),)
+    )
+
+    bare = flow_usage.RunReading(flow_run, (), ())
+    built = flow_usage.RunReading(flow_run, (), (), file_coverage=given)
+
+    assert bare.file_coverage == run_usage.FileCoverage()
+    assert flow_usage.AgentReading("a", None, None, None, None).file_coverage == (
+        run_usage.FileCoverage()
+    )
+    assert flow_usage.report_coverage([bare, built]).file_coverage == given
+
+
+def test_new_keyword_fields_do_not_change_legacy_equality_or_trailing_field_order(tmp_path):
+    flow_run = flow_usage.FlowRun(wf_id="w", session_id="s", slug="g", run_dir=tmp_path)
+    given = run_usage.FileCoverage(files_read=1)
+
+    assert flow_usage.RunReading(flow_run, (), (), file_coverage=given) == (
+        flow_usage.RunReading(flow_run, (), ())
+    )
+    assert flow_usage.AgentReading("a", None, None, None, None, file_coverage=given) == (
+        flow_usage.AgentReading("a", None, None, None, None)
+    )
+    assert flow_usage.AgentMeta(None, None, file_coverage=given) == flow_usage.AgentMeta(None, None)
+    for cls in (flow_usage.RunReading, flow_usage.AgentReading, flow_usage.AgentMeta):
+        field = next(f for f in dataclasses.fields(cls) if f.name == "file_coverage")
+        assert field.kw_only and not field.compare
+    names = [f.name for f in dataclasses.fields(flow_usage.RunReading)]
+    assert names[-1] == "unreadable_journal_files"
+    assert names.index("file_coverage") < names.index("unreadable_journal_lines")
+    assert [f.name for f in dataclasses.fields(flow_usage.StepsFromJournal)] == [
+        "steps", "step_less", "unfinished", "failed", "unreadable_journal_lines",
+    ]
+    assert [f.name for f in dataclasses.fields(flow_usage.Coverage)] == [
+        "with_step", "without_step", "started_no_result", "files_with_no_journal_entry",
+        "unreadable_lines", "unreadable_journal_lines", "unreadable_meta_files",
+        "unreadable_agent_transcripts", "unreadable_journal_files",
+    ]
+    assert [f.name for f in dataclasses.fields(flow_usage.CoverageWithSharedResponses)][-1] == (
+        "responses_in_more_than_one_transcript"
+    )
+
+
+def test_text_read_keeps_its_text_and_missing_behaviour(tmp_path):
+    files = flow_usage.Files()
+    readable = tmp_path / "t.txt"
+    readable.write_text("abc")
+    directory = tmp_path / "d"
+    directory.mkdir()
+
+    for read in (files.read_journal_text, files.read_meta_text):
+        assert read(readable) == flow_usage.TextRead(text="abc", missing=False)
+        assert read(readable).reason is None
+        assert read(tmp_path / "gone") == flow_usage.TextRead(text=None, missing=True)
+        assert read(tmp_path / "gone").reason is None
+        failed = read(directory)
+        assert (failed.text, failed.missing, failed.reason) == (None, False, "Is a directory")
+        assert failed == flow_usage.TextRead(text=None, missing=False)
+
+
+# ── `steps` pointer reading ──────────────────────────────────────────────────
+
+
+def _stream_reader(tmp_path, stream_files):
+    return dataclasses.replace(
+        flow_usage.build_reader(tmp_path),
+        notes_reader=stream_usage.Reader(files=stream_files, directory=Path("/stream")),
+    )
+
+
+def _runs_read(reader):
+    return [
+        flow_usage.read_run(run, reader.files)
+        for run in flow_usage.flow_runs(reader.projects_root, reader.files)
+    ]
+
+
+def test_report_pointer_reading_asks_for_the_displayed_parent_session_ids(tmp_path):
+    _workflows(tmp_path, ("wf_a", "sid-2"), ("wf_b", "sid-1"), ("wf_c", "sid-2"))
+    stream_files = FakeStreamFiles(
+        [json.dumps({"body": api_request_body(s, 1.0)}) for s in ("sid-1", "sid-2", "sid-gone")]
+    )
+    reader = _stream_reader(tmp_path, stream_files)
+    runs = _runs_read(reader)
+
+    reading = flow_usage.report_pointer_reading(runs, reader)
+
+    assert reading.matched_sessions == ("sid-2", "sid-1")
+    assert reading.stream_read == transcript_notes.StreamRead(state=stream_usage.ReadState.READ)
+    assert len(stream_files.read_paths) == 1
+
+
+def test_a_reader_with_no_notes_port_gives_empty_matches_and_no_stream_observation(tmp_path):
+    _workflows(tmp_path, ("wf_a", "sid-1"))
+    reader = flow_usage.Reader(files=flow_usage.Files(), projects_root=tmp_path)
+
+    reading = flow_usage.report_pointer_reading(_runs_read(reader), reader)
+
+    assert reading == transcript_notes.PointerReading(matched_sessions=(), stream_read=None)
+
+
+def test_report_matches_returns_the_same_tuple_as_before(tmp_path):
+    _workflows(tmp_path, ("wf_a", "sid-2"), ("wf_b", "sid-1"))
+    stream_files = FakeStreamFiles(
+        [json.dumps({"body": api_request_body(s, 1.0)}) for s in ("sid-1", "sid-2")]
+    )
+    reader = _stream_reader(tmp_path, stream_files)
+    runs = _runs_read(reader)
+
+    matches = flow_usage.report_matches(runs, reader)
+
+    assert matches == ("sid-2", "sid-1")
+    assert isinstance(matches, tuple)
+    assert matches == flow_usage.report_pointer_reading(runs, reader).matched_sessions
+
+
+def test_no_workflow_run_shown_asks_nothing(tmp_path):
+    stream_files = FakeStreamFiles([json.dumps({"body": api_request_body("sid-1", 1.0)})])
+    reader = _stream_reader(tmp_path, stream_files)
+
+    reading = flow_usage.report_pointer_reading([], reader)
+
+    assert reading == transcript_notes.PointerReading(matched_sessions=(), stream_read=None)
+    assert stream_files.read_paths == []
+    assert stream_files.scratch_allocations == 0

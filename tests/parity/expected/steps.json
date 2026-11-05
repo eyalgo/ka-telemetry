@@ -10,7 +10,15 @@
         "with_step": 9,
         "without_step": 1,
         "started_no_result": 0,
-        "files_with_no_journal_entry": 0
+        "files_with_no_journal_entry": 0,
+        "unreadable_lines": 0,
+        "unreadable_journal_lines": 0,
+        "unreadable_meta_files": 0,
+        "unreadable_agent_transcripts": 0,
+        "unreadable_journal_files": 0,
+        "files_read": 21,
+        "records_read": 415,
+        "files_not_read": []
       },
       "rows": [
         {
@@ -235,5 +243,16 @@
         }
       ]
     }
-  ]
+  ],
+  "unreadable_directories": [],
+  "coverage": {
+    "files_read": 21,
+    "records_read": 415,
+    "files_not_read": [],
+    "unreadable_lines": 0,
+    "unreadable_journal_lines": 0,
+    "unreadable_meta_files": 0,
+    "unreadable_agent_transcripts": 0,
+    "unreadable_journal_files": 0
+  }
 }

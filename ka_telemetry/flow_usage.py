@@ -274,10 +274,26 @@ class AgentMeta:
     agent_type: str | None
     model: str | None
     unreadable: bool = False
+    # Observation only: the one meta file this reading attempted, as a file read (no records) or a
+    # file not read. It leaves two otherwise equal readings equal.
+    file_coverage: run_usage.FileCoverage = field(
+        default=run_usage.FileCoverage(), kw_only=True, compare=False
+    )
 
 
 _NO_META = AgentMeta(agent_type=None, model=None)
-_UNREADABLE_META = AgentMeta(agent_type=None, model=None, unreadable=True)
+
+
+def _unreadable_meta(path: Path, reason: str) -> AgentMeta:
+    """The reading of a sidecar that is present and was not used, naming it with why."""
+    return AgentMeta(
+        agent_type=None,
+        model=None,
+        unreadable=True,
+        file_coverage=run_usage.FileCoverage(
+            files_not_read=(run_usage.FileNotRead(str(path), reason),)
+        ),
+    )
 
 
 def agent_meta(run_dir: Path, agent_id: str, files: Files) -> AgentMeta:
@@ -286,18 +302,23 @@ def agent_meta(run_dir: Path, agent_id: str, files: Files) -> AgentMeta:
     is not an object, or holds an `agentType` that is neither `null` nor a string reports the
     same two `None`s with `unreadable=True` (CP-417). The sidecar's `model` is never validated:
     neither report prints it. Either way this reader still reports the agent."""
-    read = files.read_meta_text(run_dir / f"agent-{agent_id}.meta.json")
+    path = run_dir / f"agent-{agent_id}.meta.json"
+    read = files.read_meta_text(path)
     if read.missing:
         return _NO_META
     if read.text is None:
-        return _UNREADABLE_META
+        return _unreadable_meta(path, read.reason or "")
     try:
         data = json.loads(read.text)
     except (ValueError, TypeError):
-        return _UNREADABLE_META
+        return _unreadable_meta(path, transcript_notes.CONTENT_UNUSABLE_REASON)
     if not isinstance(data, dict) or not _is_string_or_null(data.get("agentType")):
-        return _UNREADABLE_META
-    return AgentMeta(agent_type=data.get("agentType"), model=data.get("model"))
+        return _unreadable_meta(path, transcript_notes.CONTENT_UNUSABLE_REASON)
+    return AgentMeta(
+        agent_type=data.get("agentType"),
+        model=data.get("model"),
+        file_coverage=run_usage.FileCoverage(files_read=1),
+    )
 
 
 # ── Task 4 — an agent's spend uses the sibling's accumulator, not a copy ─────
@@ -361,6 +382,10 @@ class AgentReading:
     # The timestamps of this agent's counted responses only (`usage_records` yields one per
     # response, at the first record of its response id) — never a prompt's or a tool result's.
     timestamps: tuple[str, ...] = field(default=(), kw_only=True)
+    # Observation only: this agent's meta file and transcript, as files read and files not read.
+    file_coverage: run_usage.FileCoverage = field(
+        default=run_usage.FileCoverage(), kw_only=True, compare=False
+    )
 
 
 @dataclass(frozen=True)
@@ -389,6 +414,11 @@ class RunReading:
     # How many responses this run's rows keep that the report also found in another transcript:
     # filled in once every selected workflow run has been read, never while one is being read.
     responses_in_more_than_one_transcript: int = field(default=0, kw_only=True)
+    # Observation only: the journal, every meta file and every agent transcript this reading
+    # attempted, files not read in the order they were tried. Hand-built readings carry none.
+    file_coverage: run_usage.FileCoverage = field(
+        default=run_usage.FileCoverage(), kw_only=True, compare=False
+    )
     unreadable_journal_lines: int = 0
     unreadable_journal_files: int = 0
 
@@ -397,6 +427,22 @@ def _reason_of(error: OSError) -> str:
     """The operating system's own message for `error`, each line break (`\\r\\n`, `\\r` or `\\n`)
     folded into a single space and nothing else changed."""
     return re.sub(r"\r\n|\r|\n", " ", error.strerror or str(error))
+
+
+def _combined(parts: Iterable[run_usage.FileCoverage]) -> run_usage.FileCoverage:
+    """The coverage of `parts` taken together: files and records added, files not read kept in the
+    order the parts are given."""
+    collected = tuple(parts)
+    return run_usage.FileCoverage(
+        files_read=sum(part.files_read for part in collected),
+        records_read=sum(part.records_read for part in collected),
+        files_not_read=tuple(entry for part in collected for entry in part.files_not_read),
+    )
+
+
+def _non_blank_lines(text: str) -> int:
+    """How many lines of `text` hold something besides whitespace: the lines `steps_from` reads."""
+    return sum(1 for line in text.splitlines() if line.strip())
 
 
 _GroupKey = tuple[str, Role | None, bool]
@@ -451,6 +497,8 @@ class _PreparedRun:
     orphan_agent_files: tuple[str, ...]
     agent_files_failure: AgentFilesFailure | None
     unreadable_journal_lines: int
+    # The journal and then each meta file, in the order they were tried.
+    file_coverage: run_usage.FileCoverage
 
     @property
     def groups(self) -> dict[_GroupKey, list[_AgentHead]]:
@@ -460,15 +508,27 @@ class _PreparedRun:
 def _prepare_run(flow_run: FlowRun, files: Files) -> _PreparedRun | RunReading:
     """Parse `flow_run`'s journal (Task 2) and look up each named agent's identity (Task 3). A
     journal that could not be opened is already a whole reading, with nothing left to count."""
-    journal = files.read_journal_text(flow_run.run_dir / "journal.jsonl")
+    journal_path = flow_run.run_dir / "journal.jsonl"
+    journal = files.read_journal_text(journal_path)
     if journal.text is None and not journal.missing:
         return RunReading(
             flow_run=flow_run,
             agents=(),
             orphan_agent_files=(),
+            file_coverage=run_usage.FileCoverage(
+                files_not_read=(run_usage.FileNotRead(str(journal_path), journal.reason or ""),)
+            ),
             unreadable_journal_files=1,
         )
     parsed = steps_from(journal.text or "")
+    journal_coverage = (
+        run_usage.FileCoverage()
+        if journal.text is None
+        else run_usage.FileCoverage(
+            files_read=1,
+            records_read=_non_blank_lines(journal.text) - parsed.unreadable_journal_lines,
+        )
+    )
     step_by_agent = {s.agent_id: s for s in parsed.steps}
     journal_agent_ids = (
         set(step_by_agent) | set(parsed.step_less) | set(parsed.unfinished) | set(parsed.failed)
@@ -499,6 +559,7 @@ def _prepare_run(flow_run: FlowRun, files: Files) -> _PreparedRun | RunReading:
         orphan_agent_files=tuple(sorted(file_agent_ids - journal_agent_ids)),
         agent_files_failure=agent_files_failure,
         unreadable_journal_lines=parsed.unreadable_journal_lines,
+        file_coverage=_combined([journal_coverage, *(head.meta.file_coverage for head in heads)]),
     )
 
 
@@ -508,23 +569,32 @@ def _read_agent(
     files: Files,
     scope: run_usage.ResponseScope,
     row_key: Hashable,
-) -> AgentReading:
+) -> tuple[AgentReading, run_usage.FileCoverage]:
     """One agent's spend, read from one snapshot of its transcript, counting only the responses
-    `scope` lets `row_key` keep."""
+    `scope` lets `row_key` keep, with what that one transcript came to as a file."""
     path = flow_run.run_dir / f"agent-{head.agent_id}.jsonl"
     counter = run_usage.UnreadableLines()
-    lines = files.read_lines(path)
+    records = run_usage.RecordsRead()
+    with run_usage.observe_transcript_reads() as observed:
+        lines = files.read_lines(path)
     responses = tuple(
         run_usage.usage_records(
             path,
             _TranscriptSnapshot(lines),  # type: ignore[arg-type]
             unreadable_lines=counter,
+            records_read=records,
             response_scope=scope,
             row_key=row_key,
         )
     )
+    unreadable_transcript = counter.unreadable_files > 0
+    transcript_coverage = (
+        run_usage.FileCoverage(files_not_read=(run_usage.file_not_read(path, observed),))
+        if unreadable_transcript
+        else run_usage.FileCoverage(files_read=1, records_read=records.count)
+    )
     step_entry = head.step_entry
-    return AgentReading(
+    reading = AgentReading(
         agent_id=head.agent_id,
         step=step_entry.step if step_entry else None,
         role=step_entry.role if step_entry else None,
@@ -535,9 +605,11 @@ def _read_agent(
         failed=head.failed,
         unreadable_lines=counter.count,
         unreadable_meta_file=head.meta.unreadable,
-        unreadable_agent_transcript=counter.unreadable_files > 0,
+        unreadable_agent_transcript=unreadable_transcript,
         timestamps=tuple(timestamp for _, _, timestamp in responses if timestamp),
+        file_coverage=_combined([head.meta.file_coverage, transcript_coverage]),
     )
+    return reading, transcript_coverage
 
 
 def _row_key(flow_run: FlowRun, group: _GroupKey) -> Hashable:
@@ -553,15 +625,20 @@ def _read_prepared(
     agents in header order, so the first row to print a response is the one that keeps it. The
     agents come back in their own order."""
     readings: dict[str, AgentReading] = {}
+    transcripts: list[run_usage.FileCoverage] = []
     for group, heads in prepared.groups.items():
         key = _row_key(prepared.flow_run, group)
         for head in heads:
-            readings[head.agent_id] = _read_agent(head, prepared.flow_run, files, scope, key)
+            readings[head.agent_id], transcript = _read_agent(
+                head, prepared.flow_run, files, scope, key
+            )
+            transcripts.append(transcript)
     return RunReading(
         flow_run=prepared.flow_run,
         agents=tuple(readings[head.agent_id] for head in prepared.heads),
         orphan_agent_files=prepared.orphan_agent_files,
         agent_files_failure=prepared.agent_files_failure,
+        file_coverage=_combined([prepared.file_coverage, *transcripts]),
         unreadable_journal_lines=prepared.unreadable_journal_lines,
     )
 
@@ -733,6 +810,35 @@ def coverage(run: RunReading) -> Coverage:
     return Coverage(**figures)
 
 
+@dataclass(frozen=True)
+class ReportCoverage:
+    """What the whole report's files came to: the file coverage of every workflow run shown, added,
+    and the five unreadable counts, each added over the same runs. It holds no population figure
+    and no cost."""
+
+    file_coverage: run_usage.FileCoverage
+    unreadable_lines: int = 0
+    unreadable_journal_lines: int = 0
+    unreadable_meta_files: int = 0
+    unreadable_agent_transcripts: int = 0
+    unreadable_journal_files: int = 0
+
+
+def report_coverage(runs: Iterable[RunReading]) -> ReportCoverage:
+    """`runs` folded into the whole report's coverage, in the order the runs are given. Pure: it
+    reads what the readings already hold."""
+    shown = tuple(runs)
+    counted = [coverage(run) for run in shown]
+    return ReportCoverage(
+        file_coverage=_combined(run.file_coverage for run in shown),
+        unreadable_lines=sum(c.unreadable_lines for c in counted),
+        unreadable_journal_lines=sum(c.unreadable_journal_lines for c in counted),
+        unreadable_meta_files=sum(c.unreadable_meta_files for c in counted),
+        unreadable_agent_transcripts=sum(c.unreadable_agent_transcripts for c in counted),
+        unreadable_journal_files=sum(c.unreadable_journal_files for c in counted),
+    )
+
+
 # ── Task 7 — the report renders, and `--json` carries the same numbers ────
 
 
@@ -828,6 +934,51 @@ def _diagnostics(
     return sorted([*places, *uncounted], key=lambda failure: failure.directory.parts)
 
 
+# The coverage statement's `steps` figures line: `change_text.md`'s, verbatim. The lines both
+# reports share are `transcript_notes`'s.
+FIGURES_LINE = (
+    "Files read (journals, agent transcripts and meta files): {files}. Records read: {records}. "
+    "Unreadable lines: {lines} in agent transcripts and {journal_lines} in journals."
+)
+
+
+def coverage_statement(
+    runs: list[RunReading],
+    *,
+    unreadable_directories: Iterable[run_usage.DirectoryFailure] = (),
+    pointer_read: transcript_notes.PointerReading | None = None,
+) -> list[str]:
+    """The lines this report ends with to state its whole coverage, from the readings alone and
+    with no I/O: the figures summed over every workflow run shown, each file not read in the order
+    tried, whether everything was read, and the stream a pointer lookup read, with its state. A
+    place that could not be looked in, an agent directory that could not be listed included,
+    keeps the report from saying everything was read; the stream does not."""
+    folded = report_coverage(runs)
+    files = folded.file_coverage
+    lines = [
+        FIGURES_LINE.format(
+            files=files.files_read,
+            records=files.records_read,
+            lines=folded.unreadable_lines,
+            journal_lines=folded.unreadable_journal_lines,
+        )
+    ]
+    lines.extend(transcript_notes.not_read_line(f.file, f.reason) for f in files.files_not_read)
+    everything_was_read = not (
+        files.files_not_read
+        or folded.unreadable_lines
+        or folded.unreadable_journal_lines
+        or folded.unreadable_meta_files
+        or folded.unreadable_agent_transcripts
+        or folded.unreadable_journal_files
+        or _diagnostics(runs, unreadable_directories)
+    )
+    lines.append(transcript_notes.read_verdict_line(everything_was_read))
+    if pointer_read is not None and pointer_read.stream_read is not None:
+        lines.append(transcript_notes.stream_line(pointer_read.stream_read))
+    return lines
+
+
 def _diagnostic_line(diagnostic: _Diagnostic) -> str:
     if isinstance(diagnostic, AgentFilesFailure):
         return AGENT_FILES_UNCOUNTED_LINE.format(
@@ -853,6 +1004,7 @@ def render(
     *,
     matched_sessions: Iterable[str] = (),
     unreadable_directories: Iterable[run_usage.DirectoryFailure] = (),
+    pointer_read: transcript_notes.PointerReading | None = None,
 ) -> str:
     """The human table — one section per run, one line per `(step, role)` or fallback
     `agentType` row, carrying the row's agent types, then per model the five classes with
@@ -863,7 +1015,21 @@ def render(
     report shows that the telemetry stream holds rows for. A line for each of
     `unreadable_directories` — the places that could not be looked in — follows every run's
     section, directly above that block, and takes the place of the empty-state line when there is
-    one."""
+    one. The coverage statement (`coverage_statement`) comes last, once for the whole report."""
+    statement = "\n".join(
+        coverage_statement(
+            runs, unreadable_directories=unreadable_directories, pointer_read=pointer_read
+        )
+    )
+    return _body(runs, matched_sessions, unreadable_directories) + statement + "\n"
+
+
+def _body(
+    runs: list[RunReading],
+    matched_sessions: Iterable[str],
+    unreadable_directories: Iterable[run_usage.DirectoryFailure],
+) -> str:
+    """Everything `render` prints before the coverage statement, ending with the note block."""
     lines = [FALLBACK_NOTE, transcript_notes.SPAN_LINE, ""]
     directories = [
         _diagnostic_line(diagnostic) for diagnostic in _diagnostics(runs, unreadable_directories)
@@ -903,25 +1069,51 @@ def render(
     return transcript_notes.append_notes("\n".join(lines).rstrip(), matched_sessions)
 
 
-def _coverage_json(run: RunReading) -> dict[str, int | None]:
+_UNREADABLE_KINDS = (
+    "unreadable_lines",
+    "unreadable_journal_lines",
+    "unreadable_meta_files",
+    "unreadable_agent_transcripts",
+    "unreadable_journal_files",
+)
+
+
+def _file_members(files: run_usage.FileCoverage) -> dict[str, object]:
+    """The three members that state the files: how many were read, the records in them and each
+    file not read."""
+    return {
+        "files_read": files.files_read,
+        "records_read": files.records_read,
+        "files_not_read": run_usage.files_not_read_members(files.files_not_read),
+    }
+
+
+def _coverage_json(run: RunReading) -> dict[str, object]:
+    """One run's coverage object, every member present on every input but the shared-response
+    count, which counts something kept and not something left out, so it stays absent at zero.
+    The members present before the coverage statement keep their order; the files come last."""
     cov = coverage(run)
-    members = {
+    members: dict[str, object] = {
         "with_step": cov.with_step,
         "without_step": cov.without_step,
         "started_no_result": cov.started_no_result,
         "files_with_no_journal_entry": cov.files_with_no_journal_entry,
     }
-    for name in (
-        "unreadable_lines",
-        "unreadable_journal_lines",
-        "unreadable_meta_files",
-        "unreadable_agent_transcripts",
-        "unreadable_journal_files",
-    ):
-        if getattr(cov, name) > 0:
-            members[name] = getattr(cov, name)
+    for name in _UNREADABLE_KINDS:
+        members[name] = getattr(cov, name)
     if cov.responses_in_more_than_one_transcript > 0:
         members["responses_in_more_than_one_transcript"] = cov.responses_in_more_than_one_transcript
+    members.update(_file_members(run.file_coverage))
+    return members
+
+
+def _report_coverage_json(runs: list[RunReading]) -> dict[str, object]:
+    """The whole report's coverage object: the files, then the five unreadable counts, each
+    summed over the runs shown by the fold the text uses."""
+    folded = report_coverage(runs)
+    members = _file_members(folded.file_coverage)
+    for name in _UNREADABLE_KINDS:
+        members[name] = getattr(folded, name)
     return members
 
 
@@ -931,8 +1123,9 @@ def render_json(
     unreadable_directories: Iterable[run_usage.DirectoryFailure] = (),
 ) -> str:
     """The machine rows — same fallback note, `span` statement and per-run coverage as `render`,
-    the same never-summed five classes, and `unreadable_directories` when any place could not be
-    looked in. It carries no note block and reads no stream."""
+    the same never-summed five classes, then `unreadable_directories` (an empty list when every
+    place could be looked in) and the whole report's `coverage`. It carries no note block and
+    reads no stream."""
     payload = {
         "fallback": FALLBACK_NOTE,
         "span": transcript_notes.SPAN_LINE,
@@ -968,12 +1161,11 @@ def render_json(
             for run in runs
         ],
     }
-    directories = [
+    payload["unreadable_directories"] = [
         {"directory": str(d.directory), "reason": d.reason}
         for d in _diagnostics(runs, unreadable_directories)
     ]
-    if directories:
-        payload["unreadable_directories"] = directories
+    payload["coverage"] = _report_coverage_json(runs)
     return json.dumps(payload, indent=2)
 
 
@@ -991,6 +1183,9 @@ class TextRead:
 
     text: str | None
     missing: bool
+    # The operating system's message for a read that failed with something at the path; observation
+    # only, so two otherwise equal outcomes stay equal.
+    reason: str | None = field(default=None, kw_only=True, compare=False)
 
 
 def _stat_entry(path: Path) -> os.stat_result | None:
@@ -1167,8 +1362,8 @@ class Files:
             return TextRead(text=path.read_text(encoding="utf-8", errors="replace"), missing=False)
         except (FileNotFoundError, NotADirectoryError):
             return TextRead(text=None, missing=True)
-        except OSError:
-            return TextRead(text=None, missing=False)
+        except OSError as error:
+            return TextRead(text=None, missing=False, reason=_reason_of(error))
 
     def read_meta_text(self, path: Path) -> TextRead:
         """`path`'s whole text as an outcome that keeps an absent file apart from one that is
@@ -1180,19 +1375,29 @@ class Files:
             return TextRead(text=path.read_text(encoding="utf-8", errors="replace"), missing=False)
         except (FileNotFoundError, ValueError):
             return TextRead(text=None, missing=True)
-        except OSError:
-            return TextRead(text=None, missing=False)
+        except OSError as error:
+            return TextRead(text=None, missing=False, reason=_reason_of(error))
 
     def read_lines(self, path: Path) -> list[str] | None:
         """`path`'s lines, or `None` when it cannot be read at all. The exact shape
         `run_usage.usage_records` expects of its own `files` argument — this port hands itself
         straight to that imported function rather than owning a second implementation. A name no
         file can have (`open` refuses it with `ValueError`, as in `read_meta_text`) reads as
-        `None`, the same as an absent file."""
+        `None`, the same as an absent file. How the read ended goes to the report observing it
+        (`run_usage.observe_read`), the system's reason included."""
         try:
-            return path.read_text(encoding="utf-8", errors="replace").splitlines()
-        except (OSError, ValueError):
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except (*_ABSENCE_ERRORS, ValueError):
+            run_usage.observe_read(run_usage.TranscriptRead(lines=None, missing=True))
             return None
+        except OSError as error:
+            run_usage.observe_read(
+                run_usage.TranscriptRead(lines=None, missing=False, reason=_reason_of(error))
+            )
+            return None
+        lines = text.splitlines()
+        run_usage.observe_read(run_usage.TranscriptRead(lines=tuple(lines), missing=False))
+        return lines
 
 
 # ── The composition root: the only place a concrete implementation is constructed ────
@@ -1230,15 +1435,25 @@ def read_steps(reader: Reader) -> StepsReading:
     )
 
 
+def report_pointer_reading(
+    runs: Iterable[RunReading], reader: Reader
+) -> transcript_notes.PointerReading:
+    """The parent sessions this report shows that the telemetry stream holds agent rows for, in
+    the order the workflow runs are displayed, once each, together with what the one attempt to
+    read the stream came to. A reader with no `notes_reader` reads no stream at all: no matches
+    and no observation."""
+    if reader.notes_reader is None:
+        return transcript_notes.PointerReading()
+    return transcript_notes.read_pointer_report(
+        (run.flow_run.session_id for run in runs), reader.notes_reader
+    )
+
+
 def report_matches(runs: Iterable[RunReading], reader: Reader) -> tuple[str, ...]:
     """The parent sessions this report shows that the telemetry stream holds agent rows for, in
     the order the workflow runs are displayed, once each — `()` for a reader with no
     `notes_reader`, which reads no stream at all."""
-    if reader.notes_reader is None:
-        return ()
-    return transcript_notes.matched_sessions(
-        (run.flow_run.session_id for run in runs), reader.notes_reader
-    )
+    return report_pointer_reading(runs, reader).matched_sessions
 
 
 def build_reader(projects_root: Path | None = None) -> Reader:
@@ -1319,10 +1534,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(render_json(readings, unreadable_directories=unreadable_directories))
     else:
+        pointers = report_pointer_reading(readings, reader)
         text = render(
             readings,
-            matched_sessions=report_matches(readings, reader),
+            matched_sessions=pointers.matched_sessions,
             unreadable_directories=unreadable_directories,
+            pointer_read=pointers,
         )
         print(run_usage.printable(text), end="")
     return 0

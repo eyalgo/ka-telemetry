@@ -165,10 +165,20 @@ def _cut_declared_causes(lines: list[str]) -> list[str]:
     return cut
 
 
+def _without_reference_coverage(printed: str) -> str:
+    """Validate CP-1032's whole statement before restoring stored comparison bytes."""
+    assert printed.endswith(REFERENCE_COVERAGE_TEXT), "CP-1032: exact final statement required"
+    lines = printed.splitlines()
+    assert sum(line.startswith("Files read:") for line in lines) == 1
+    assert lines.count(REFERENCE_COVERAGE_LINES[1]) == 1
+    assert lines.count(REFERENCE_COVERAGE_LINES[2]) == 1
+    return printed[:-len(REFERENCE_COVERAGE_TEXT)]
+
+
 def agents_text_without_declared_lines(printed: str) -> str:
-    """`agents` text with the one line this change adds taken out: the CP-287 marking, which must
-    be present, once, directly after `Total cost_usd:`."""
-    lines = printed.splitlines(keepends=True)
+    """Validate and remove the final coverage statement, then the CP-287 marking and causes.
+    The marking remains present once, directly after `Total cost_usd:` in the prior output."""
+    lines = _without_reference_coverage(printed).splitlines(keepends=True)
     marks = [i for i, line in enumerate(lines) if line == COST_MARKING + "\n"]
     assert len(marks) == 1, f"CP-287: the cost marking must be printed once, found {len(marks)}"
     assert lines[marks[0] - 1].startswith("Total cost_usd: "), (
@@ -181,10 +191,10 @@ def agents_text_without_declared_lines(printed: str) -> str:
 def check_text_without_declared_lines(
     printed: str, *, skipped_lines: int = STORED_SKIPPED_LINES
 ) -> str:
-    """`check` text with the lines this change adds taken out: the CP-288 marking, which must be
-    present, once, as the last line, and the CP-356 `logs.jsonl` count line, which must be present
-    once with `skipped_lines` as its count (the stored data set's), and absent when that is 0."""
-    lines = printed.splitlines(keepends=True)
+    """Validate and remove coverage, then the prior marking, logs count and causes.
+    The marking is the last prior line; the logs count is present once with `skipped_lines`
+    as its count (the stored data set's), and absent when that is 0."""
+    lines = _without_reference_coverage(printed).splitlines(keepends=True)
     assert lines and lines[-1] == COST_MARKING + "\n", (
         "CP-288: the cost marking must be the last line of the check"
     )
@@ -206,7 +216,7 @@ def check_text_without_declared_lines(
 def json_without_declared_members(
     printed: str, *, unreadable_metric_lines: int = 0, check_skipped_lines: int | None = None
 ) -> str:
-    """A JSON report with the members this change adds taken out, and nothing else changed:
+    """Validate the final ordered coverage object before removing prior declared additions:
     CP-330 — the count, first, equal to `unreadable_metric_lines` (0 over the stored data set) —
     CP-353, CP-362 — `metrics_file`, directly after the count, exactly `{"state": "read"}` — CP-289
     — the cost note, last, and the marking's words — and, for `check --json` only, CP-357 —
@@ -214,6 +224,14 @@ def json_without_declared_members(
     document = json.loads(printed)
     serialized = json.dumps(document, indent=2) + "\n"
     assert printed == serialized, diff(serialized, printed)
+    assert list(document)[-1] == "coverage", "CP-1032: coverage must be last"
+    coverage = document["coverage"]
+    assert list(coverage) == list(REFERENCE_COVERAGE_MEMBER)
+    assert coverage == REFERENCE_COVERAGE_MEMBER
+    assert all(type(coverage[key]) is int for key in (
+        "files_read", "records_read", "unreadable_lines"
+    ))
+    del document["coverage"]
     assert list(document)[0] == UNREADABLE_COUNT_MEMBER, (
         f"CP-330: {UNREADABLE_COUNT_MEMBER} must be first"
     )
@@ -306,6 +324,7 @@ def test_installed_check_equals_stored_totals_block(installed, home):
         SKIPPED_LINES_MEMBER,
         "metrics_check",
         COST_NOTE_MEMBER,
+        "coverage",
     ]
 
 
@@ -330,7 +349,7 @@ def _stored_check_text() -> str:
     """What `check` prints over the stored data set once this change's lines are in."""
     return LOGS_COVERAGE_LINE.format(count=STORED_SKIPPED_LINES) + "\n" + current_heading_in(
         _totals_block(_stored("agents.txt"))
-    ) + COST_MARKING + "\n"
+    ) + COST_MARKING + "\n" + REFERENCE_COVERAGE_TEXT
 
 
 def _stored_check_json() -> str:
@@ -340,6 +359,7 @@ def _stored_check_json() -> str:
         SKIPPED_LINES_MEMBER: STORED_SKIPPED_LINES,
         "metrics_check": json.loads(_stored("agents.json"))["metrics_check"],
         COST_NOTE_MEMBER: COST_MARKING,
+        "coverage": dict(REFERENCE_COVERAGE_MEMBER),
     }
     return json.dumps(document, indent=2) + "\n"
 
@@ -442,7 +462,7 @@ def _stored_agents_text() -> str:
     lines = text.splitlines(keepends=True)
     total = next(i for i, line in enumerate(lines) if line.startswith("Total cost_usd: "))
     marked = "".join([*lines[: total + 1], COST_MARKING + "\n", *lines[total + 1 :]])
-    return _with_causes_in_place(marked)
+    return _with_causes_in_place(marked) + REFERENCE_COVERAGE_TEXT
 
 
 def test_parity_accepts_the_complete_new_heading_once_and_restores_the_stored_one():
@@ -509,3 +529,212 @@ def test_parity_rejects_a_changed_figure_alongside_the_renamed_heading(command):
 
     stored = _stored("agents.txt") if command == "agents" else _totals_block(_stored("agents.txt"))
     assert translated != stored, "the comparison must still see the one-millionth difference"
+
+
+# ── the coverage statement and member: validated, then set aside, nothing else (CP-1032) ─────────
+#
+# The words are `change_text.md`'s, copied as test data. Over the reference stream the statement is
+# exactly these three lines and the member exactly this value in this order.
+
+REFERENCE_COVERAGE_LINES = [
+    "Files read: 2. Records read: 33. Unreadable lines: 1.",
+    "ka-telemetry read logs.jsonl and metrics.jsonl to their end, so no file was left unread.",
+    "The figures above leave out what this report could not read.",
+]
+REFERENCE_COVERAGE_TEXT = "".join(line + "\n" for line in REFERENCE_COVERAGE_LINES)
+REFERENCE_COVERAGE_MEMBER = {
+    "files_read": 2,
+    "records_read": 33,
+    "files_not_read": [],
+    "unreadable_lines": 1,
+}
+
+
+def _with_causes_in_json(document: dict) -> dict:
+    for entry in document.get("metrics_check") or []:
+        entry[CAUSES_MEMBER] = (
+            NO_METRIC_CAUSES if entry["metric_cost_usd"] is None
+            else MISMATCH_CAUSES if entry["within_tolerance"] is False else []
+        )
+    return document
+
+
+def _agents_printed_text() -> str:
+    return _stored_agents_text()
+
+
+def _check_printed_text() -> str:
+    return _with_causes_in_place(_stored_check_text())
+
+
+def _agents_printed_json(coverage=REFERENCE_COVERAGE_MEMBER) -> dict:
+    stored = json.loads(_stored("agents.json"))
+    document = {
+        UNREADABLE_COUNT_MEMBER: 0,
+        METRICS_FILE_MEMBER: dict(METRICS_FILE_READ),
+        **stored,
+        COST_NOTE_MEMBER: COST_MARKING,
+        "coverage": json.loads(json.dumps(coverage)),
+    }
+    return _with_causes_in_json(document)
+
+
+def _check_printed_json(coverage=REFERENCE_COVERAGE_MEMBER) -> dict:
+    document = json.loads(_stored_check_json())
+    document["coverage"] = json.loads(json.dumps(coverage))
+    return _with_causes_in_json(document)
+
+
+def _dumped(document: dict) -> str:
+    return json.dumps(document, indent=2) + "\n"
+
+
+def test_adapters_set_aside_only_the_exact_reference_coverage():
+    assert agents_text_without_declared_lines(_agents_printed_text()) == _stored("agents.txt")
+    assert check_text_without_declared_lines(_check_printed_text()) == _totals_block(
+        _stored("agents.txt")
+    )
+    assert json_without_declared_members(_dumped(_agents_printed_json())) == _stored("agents.json")
+    stored_checks = json.loads(_stored("agents.json"))["metrics_check"]
+    assert json_without_declared_members(
+        _dumped(_check_printed_json()), check_skipped_lines=STORED_SKIPPED_LINES
+    ) == json.dumps({"metrics_check": stored_checks}, indent=2) + "\n"
+
+
+def _text_mutations(printed: str) -> dict[str, str]:
+    first, second, third = REFERENCE_COVERAGE_LINES
+    return {
+        "wrong records count": printed.replace("Records read: 33", "Records read: 34"),
+        "wrong files count": printed.replace("Files read: 2", "Files read: 1"),
+        "wrong unreadable count": printed.replace("Unreadable lines: 1.", "Unreadable lines: 0."),
+        "a file named wrongly": printed.replace(second, "ka-telemetry read logs.jsonl to its end."),
+        "a full-read verdict on the reference stream": printed.replace(
+            third, "Everything the figures above come from was read, with no line unreadable."
+        ),
+        "statement missing": printed.replace(REFERENCE_COVERAGE_TEXT, ""),
+        "statement twice": printed + REFERENCE_COVERAGE_TEXT,
+        "figures line twice": printed.replace(
+            REFERENCE_COVERAGE_TEXT, first + "\n" + REFERENCE_COVERAGE_TEXT
+        ),
+        "read line twice": printed.replace(
+            REFERENCE_COVERAGE_TEXT, second + "\n" + REFERENCE_COVERAGE_TEXT
+        ),
+        "verdict twice": printed.replace(
+            REFERENCE_COVERAGE_TEXT, third + "\n" + REFERENCE_COVERAGE_TEXT
+        ),
+        "lines reordered": printed.replace(
+            REFERENCE_COVERAGE_TEXT, "".join(f"{x}\n" for x in (first, third, second))
+        ),
+        "an unrelated line after the statement": printed + "A line nobody declared.\n",
+        "a line of the statement dropped": printed.replace(second + "\n", ""),
+    }
+
+
+@pytest.mark.parametrize("command", ["agents", "check"])
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "wrong records count",
+        "wrong files count",
+        "wrong unreadable count",
+        "a file named wrongly",
+        "a full-read verdict on the reference stream",
+        "statement missing",
+        "statement twice",
+        "figures line twice",
+        "read line twice",
+        "verdict twice",
+        "lines reordered",
+        "an unrelated line after the statement",
+        "a line of the statement dropped",
+    ],
+)
+def test_adapters_reject_a_wrong_duplicate_reordered_or_incomplete_coverage_in_text(
+    command, damage
+):
+    printed = _agents_printed_text() if command == "agents" else _check_printed_text()
+    damaged = _text_mutations(printed)[damage]
+    assert damaged != printed
+    cut = (
+        agents_text_without_declared_lines if command == "agents"
+        else check_text_without_declared_lines
+    )
+
+    with pytest.raises(AssertionError):
+        cut(damaged)
+
+
+def _json_mutations(document: dict) -> dict[str, dict]:
+    def changed(edit):
+        copy = json.loads(json.dumps(document))
+        edit(copy)
+        return copy
+
+    def reorder(copy):
+        coverage = copy.pop("coverage")
+        copy["coverage"] = {key: coverage[key] for key in reversed(list(coverage))}
+
+    def move_before_note(copy):
+        coverage = copy.pop("coverage")
+        note = copy.pop(COST_NOTE_MEMBER)
+        copy["coverage"] = coverage
+        copy[COST_NOTE_MEMBER] = note
+
+    return {
+        "wrong records count": changed(lambda d: d["coverage"].update(records_read=34)),
+        "wrong files count": changed(lambda d: d["coverage"].update(files_read=1)),
+        "wrong unreadable count": changed(lambda d: d["coverage"].update(unreadable_lines=0)),
+        "boolean unreadable count": changed(lambda d: d["coverage"].update(unreadable_lines=True)),
+        "a file entry present": changed(
+            lambda d: d["coverage"].update(
+                files_not_read=[{"file": "metrics.jsonl", "reason": "Is a directory"}]
+            )
+        ),
+        "keys reordered": changed(reorder),
+        "an old key kept": changed(lambda d: d["coverage"].update(unreadable_records=1)),
+        "member missing": changed(lambda d: d.pop("coverage")),
+        "member not last": changed(move_before_note),
+        "an unrelated member after": changed(lambda d: d.update(extra=1)),
+    }
+
+
+@pytest.mark.parametrize("command", ["agents", "check"])
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "wrong records count",
+        "wrong files count",
+        "wrong unreadable count",
+        "boolean unreadable count",
+        "a file entry present",
+        "keys reordered",
+        "an old key kept",
+        "member missing",
+        "member not last",
+        "an unrelated member after",
+    ],
+)
+def test_adapters_reject_a_wrong_duplicate_reordered_or_incomplete_coverage_in_json(
+    command, damage
+):
+    document = _agents_printed_json() if command == "agents" else _check_printed_json()
+    damaged = _json_mutations(document)[damage]
+    assert _dumped(damaged) != _dumped(document)
+    arguments = {} if command == "agents" else {"check_skipped_lines": STORED_SKIPPED_LINES}
+
+    with pytest.raises(AssertionError):
+        json_without_declared_members(_dumped(damaged), **arguments)
+
+
+@pytest.mark.parametrize("command", ["agents", "check"])
+def test_adapters_reject_a_duplicate_coverage_member_in_json(command):
+    document = _agents_printed_json() if command == "agents" else _check_printed_json()
+    printed = _dumped(document)
+    duplicate = (
+        printed[:-3] + ',\n  "coverage": '
+        + json.dumps(document["coverage"]) + "\n}\n"
+    )
+    assert json.loads(duplicate) == document
+    arguments = {} if command == "agents" else {"check_skipped_lines": STORED_SKIPPED_LINES}
+    with pytest.raises(AssertionError):
+        json_without_declared_members(duplicate, **arguments)

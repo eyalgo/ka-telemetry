@@ -511,3 +511,202 @@ def test_caller_facing_functions_return_baseline_values_on_all_four_station_fixt
             for model, s in spend.items()
         } == expected["spend"]
         assert context_gauge.current_context(path, files) == expected["context"]
+
+
+# ── `ContextReading.file_coverage` — which file was read, and how many records it held ──
+
+NO_USAGE_TRANSCRIPT = (
+    PARITY
+    / "projects"
+    / "-home-user-code-reader"
+    / "7ef055ef-5823-4b0d-845c-efc5b4fdab28.jsonl"
+)
+NOTHING_THERE = "nothing was there when ka-telemetry went to read it"
+
+
+def _coverage(reading):
+    return reading.file_coverage
+
+
+def test_clean_reference_transcript_reads_one_file_and_seven_records(tmp_path):
+    reading = _rich(_reference(tmp_path))
+
+    assert _coverage(reading) == run_usage.FileCoverage(
+        files_read=1, records_read=7, files_not_read=()
+    )
+    assert (reading.context_size, reading.unreadable_lines) == (34224, 0)
+
+
+@pytest.mark.parametrize("text", ["", "\n\n  \n"], ids=["empty", "blank-only"])
+def test_empty_and_blank_only_files_are_completed_reads_with_no_records(tmp_path, text):
+    transcript = tmp_path / "t.jsonl"
+    transcript.write_text(text)
+
+    reading = _rich(transcript)
+
+    assert _coverage(reading) == run_usage.FileCoverage(files_read=1, records_read=0)
+    assert reading.context_size is None
+
+
+def test_a_transcript_with_no_assistant_usage_still_counts_its_records(tmp_path):
+    transcript = tmp_path / "t.jsonl"
+    shutil.copyfile(NO_USAGE_TRANSCRIPT, transcript)
+
+    reading = _rich(transcript)
+
+    assert reading.context_size is None
+    assert _coverage(reading) == run_usage.FileCoverage(files_read=1, records_read=6)
+
+
+def test_all_rejected_content_is_one_file_read_with_zero_records(tmp_path):
+    transcript = tmp_path / "t.jsonl"
+    transcript.write_text(f"{BAD_JSON}\n\"x\"\n5\n")
+
+    reading = _rich(transcript)
+
+    assert _coverage(reading) == run_usage.FileCoverage(files_read=1, records_read=0)
+    assert (reading.context_size, reading.unreadable_lines) == (None, 3)
+
+
+def test_records_are_counted_before_repeated_response_ids_are_skipped(tmp_path):
+    rejected_reusing_an_id = {
+        "type": "assistant",
+        "message": {"id": "m1", "usage": {"input_tokens": "x"}},
+    }
+    transcript = _write(
+        tmp_path / "t.jsonl",
+        [
+            _response("m1", input_tokens=5),
+            _response("m1", input_tokens=5),
+            _response("m1", input_tokens=5),
+            {"type": "assistant", "message": {"usage": {"input_tokens": 8}}},
+            {"type": "user", "message": {"content": "hi"}},
+            rejected_reusing_an_id,
+        ],
+    )
+
+    reading = _rich(transcript)
+
+    assert _coverage(reading).records_read == 5
+    assert reading.unreadable_lines == 1
+    assert reading.context_size == 8
+
+
+def test_records_plus_unreadable_lines_equal_the_non_blank_lines(tmp_path):
+    lines = [
+        json.dumps(_response("m1", input_tokens=3, cache_read=4)),
+        "",
+        BAD_JSON,
+        "   ",
+        json.dumps(["wrong", "kind"]),
+        json.dumps({"type": "user", "message": {"content": "hi"}}),
+        json.dumps(_response("m2", input_tokens=10, cache_creation=20)),
+        '{"type": "assistant", "message": {"id": "m3", "usa',
+    ]
+    transcript = tmp_path / "t.jsonl"
+    transcript.write_text("\n".join(lines))
+    non_blank = sum(1 for line in lines if line.strip())
+
+    reading = _rich(transcript)
+
+    assert _coverage(reading).records_read + reading.unreadable_lines == non_blank
+    assert (_coverage(reading).records_read, reading.unreadable_lines) == (3, 3)
+    assert reading.context_size == context_gauge.current_context(transcript, run_usage.Files())
+
+
+def test_a_missing_path_is_one_file_not_read_with_the_nothing_there_reason(tmp_path):
+    path = tmp_path / "absent.jsonl"
+
+    reading = _rich(path)
+
+    assert _coverage(reading) == run_usage.FileCoverage(
+        files_read=0,
+        records_read=0,
+        files_not_read=(run_usage.FileNotRead(str(path), NOTHING_THERE),),
+    )
+    assert reading.unreadable_transcripts == 0
+
+
+def test_a_failed_read_with_something_there_names_the_os_reason():
+    path = Path("/a/directory.jsonl")
+    files = _ScriptedFiles(
+        run_usage.TranscriptRead(lines=None, missing=False, reason="Is a directory")
+    )
+
+    reading = _rich(path, files)
+
+    assert _coverage(reading) == run_usage.FileCoverage(
+        files_read=0,
+        records_read=0,
+        files_not_read=(run_usage.FileNotRead(str(path), "Is a directory"),),
+    )
+    assert (reading.unreadable_transcripts, reading.context_size) == (1, None)
+
+
+def test_a_reason_folded_by_os_reason_reaches_coverage_unchanged():
+    folded = run_usage.os_reason(OSError(5, "first\r\nsecond\rthird\nfourth"))
+    files = _ScriptedFiles(run_usage.TranscriptRead(lines=None, missing=False, reason=folded))
+
+    reading = _rich(Path("/t.jsonl"), files)
+
+    assert folded == "first second third fourth"
+    assert _coverage(reading).files_not_read[0].reason == folded
+
+
+def test_a_port_that_offers_no_reason_supplies_none_to_coverage():
+    files = _ScriptedFiles(run_usage.TranscriptRead(lines=None, missing=False))
+
+    reading = _rich(Path("/t.jsonl"), files)
+
+    assert _coverage(reading).files_not_read == (run_usage.FileNotRead("/t.jsonl", ""),)
+
+
+def test_failed_read_runs_no_size_reader_and_contributes_nothing():
+    files = _ScriptedFiles(
+        run_usage.TranscriptRead(lines=None, missing=False, reason="Permission denied")
+    )
+    size_reader_calls = []
+
+    def size_reader(path, port):
+        size_reader_calls.append(path)
+        return 99
+
+    reading = context_gauge.read_context(Path("/t.jsonl"), files, size_reader=size_reader)
+
+    assert size_reader_calls == []
+    assert (reading.context_size, reading.unreadable_lines) == (None, 0)
+    assert (_coverage(reading).files_read, _coverage(reading).records_read) == (0, 0)
+
+
+def test_one_read_outcome_call_and_one_size_reader_call_on_the_snapshot():
+    lines = (json.dumps(_response("m1", input_tokens=4)), BAD_JSON)
+    files = _ScriptedFiles(run_usage.TranscriptRead(lines=lines, missing=False))
+    path = Path("/never/touched.jsonl")
+    size_reader_calls = []
+
+    def size_reader(given_path, port):
+        size_reader_calls.append((given_path, port))
+        return context_gauge.current_context(given_path, port)
+
+    reading = context_gauge.read_context(path, files, size_reader=size_reader)
+
+    assert files.calls == [("read_outcome", path)]
+    assert len(size_reader_calls) == 1
+    assert size_reader_calls[0][0] == path
+    assert size_reader_calls[0][1] is not files
+    assert _coverage(reading) == run_usage.FileCoverage(files_read=1, records_read=1)
+    assert reading.context_size == 4
+
+
+def test_file_coverage_is_optional_keyword_only_and_not_compared():
+    bare = context_gauge.ContextReading(context_size=1)
+    covered = context_gauge.ContextReading(
+        context_size=1, file_coverage=run_usage.FileCoverage(files_read=1, records_read=9)
+    )
+
+    assert bare.file_coverage == run_usage.FileCoverage()
+    assert bare == covered
+    with pytest.raises(TypeError):
+        context_gauge.ContextReading(1, 0, 0, run_usage.FileCoverage())  # type: ignore[misc]
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        bare.file_coverage = run_usage.FileCoverage(files_read=1)  # type: ignore[misc]

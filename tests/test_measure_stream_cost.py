@@ -220,6 +220,32 @@ class TestChildCommand:
         assert stdout_path == Path("report.out")
 
 
+class TestSessionPointerChildCommand:
+    def test_child_is_the_interpreter_on_an_entry_asking_for_the_generated_sessions(self):
+        processes = RecordingProcesses()
+        relative_directory = Path("somewhere") / "generated"
+
+        cost.measure_report(
+            cost.SESSION_POINTER_READ,
+            relative_directory,
+            checkout_root=Path("the-checkout"),
+            output_path=Path("pointers.out"),
+            processes=processes,
+            clock=FakeClock(),
+        )
+
+        (argv, cwd, stdout_path), = processes.started
+        assert argv[:5] == [os.path.abspath(sys.executable), "-E", "-S", "-B", "-c"]
+        entry = argv[5]
+        assert "matched_sessions" in entry
+        assert argv[6:] == [
+            os.path.abspath(relative_directory),
+            *(session[0] for session in cost._SESSIONS),
+        ]
+        assert cwd == Path("the-checkout")
+        assert stdout_path == Path("pointers.out")
+
+
 class TestExitNormalisation:
     def test_nonzero_exit_status_is_returned_unchanged(self):
         run = measure(RecordingProcesses(wait_status=EXITED_WITH_STATUS_3))
@@ -273,6 +299,22 @@ RESULT_LINE = re.compile(
     r"peak memory (\d+\.\d) MB, time (\d+\.\d) s$"
 )
 SMALL_SIZES = (20_000, 40_000, 60_000)
+
+# The words for the read `runs` and `steps` make of logs.jsonl, as `change_text.md` gives them.
+POINTER_READ = "The read of logs.jsonl by ka-telemetry runs and ka-telemetry steps"
+POINTER_RESULT_LINE = re.compile(
+    rf"^{re.escape(POINTER_READ)}, on (\d+ (?:MB|GB)) of stream data: "
+    r"peak memory (\d+\.\d) MB, time (\d+\.\d) s$"
+)
+POINTER_FAILURE_SUBJECT = (
+    "The run measuring the read of logs.jsonl by ka-telemetry runs and ka-telemetry steps"
+)
+NEXT_STEP_AFTER_POINTER_READ_FAILURE = (
+    "If the run measuring the read of logs.jsonl wrote an error above this line, resolve it, "
+    "then run python3 tools/measure_stream_cost.py again."
+)
+# `FakeMeasure` answers by call number; at each size the order is agents, check, session pointers.
+AGENTS_AT_SECOND_SIZE, CHECK_AT_THIRD_SIZE, POINTERS_AT_THIRD_SIZE = 4, 8, 9
 
 
 def result(peak_megabytes: float = 12.0, seconds: float = 1.0, *, status: int = 0,
@@ -468,7 +510,7 @@ class TestEntryPointComposition:
 
 
 class TestOrdering:
-    def test_runs_agents_then_check_for_each_size_smallest_first_one_at_a_time(self, tmp_path):
+    def test_runs_agents_check_then_pointers_at_each_size_smallest_first(self, tmp_path):
         measure, generate = FakeMeasure(), FakeGenerate()
         measure.events = generate.events
 
@@ -477,27 +519,32 @@ class TestOrdering:
         )
 
         assert status == 0
+        pointers = cost.SESSION_POINTER_READ
         assert measure.calls == [
-            ("agents", "100000000"), ("check", "100000000"),
-            ("agents", "300000000"), ("check", "300000000"),
-            ("agents", "1000000000"), ("check", "1000000000"),
+            ("agents", "100000000"), ("check", "100000000"), (pointers, "100000000"),
+            ("agents", "300000000"), ("check", "300000000"), (pointers, "300000000"),
+            ("agents", "1000000000"), ("check", "1000000000"), (pointers, "1000000000"),
         ]
         assert generate.sizes == [100_000_000, 300_000_000, 1_000_000_000]
         assert generate.events == [
             ("generate", "100000000"),
             ("start", "agents"), ("end", "agents"), ("start", "check"), ("end", "check"),
+            ("start", pointers), ("end", pointers),
             ("generate", "300000000"),
             ("start", "agents"), ("end", "agents"), ("start", "check"), ("end", "check"),
+            ("start", pointers), ("end", pointers),
             ("generate", "1000000000"),
             ("start", "agents"), ("end", "agents"), ("start", "check"), ("end", "check"),
+            ("start", pointers), ("end", pointers),
         ]
 
 
 class TestOutput:
     def test_stdout_is_exactly_one_line_per_run_and_nothing_else(self, tmp_path):
         measure = FakeMeasure({
-            1: result(1234.56, 41.25), 2: result(1000.0, 3.0), 3: result(2000.04, 9.99),
-            4: result(5.0, 0.04), 5: result(2345.67, 120.0), 6: result(2210.0, 39.84),
+            1: result(1234.56, 41.25), 2: result(1000.0, 3.0), 3: result(80.04, 4.99),
+            4: result(2000.04, 9.99), 5: result(5.0, 0.04), 6: result(81.0, 12.0),
+            7: result(2345.67, 120.0), 8: result(2210.0, 39.84), 9: result(82.5, 40.25),
         })
 
         storage = cost.TemporaryStorage(parent=tmp_path)
@@ -508,10 +555,13 @@ class TestOutput:
         assert stdout == [
             "agents on 100 MB of stream data: peak memory 1234.6 MB, time 41.2 s",
             "check on 100 MB of stream data: peak memory 1000.0 MB, time 3.0 s",
+            f"{POINTER_READ}, on 100 MB of stream data: peak memory 80.0 MB, time 5.0 s",
             "agents on 300 MB of stream data: peak memory 2000.0 MB, time 10.0 s",
             "check on 300 MB of stream data: peak memory 5.0 MB, time 0.0 s",
+            f"{POINTER_READ}, on 300 MB of stream data: peak memory 81.0 MB, time 12.0 s",
             "agents on 1 GB of stream data: peak memory 2345.7 MB, time 120.0 s",
             "check on 1 GB of stream data: peak memory 2210.0 MB, time 39.8 s",
+            f"{POINTER_READ}, on 1 GB of stream data: peak memory 82.5 MB, time 40.2 s",
         ]
         assert stderr == []
 
@@ -528,7 +578,7 @@ class TestOutput:
         )
 
         for line in stdout:
-            assert RESULT_LINE.match(line), line
+            assert RESULT_LINE.match(line) or POINTER_RESULT_LINE.match(line), line
 
     def test_progress_goes_to_standard_error_only(self, tmp_path):
         measure = FakeMeasure({3: result(status=1)})
@@ -545,7 +595,19 @@ class TestOutput:
         status, stdout, _stderr = orchestrate(cost.TemporaryStorage(parent=tmp_path))
 
         assert status == 0
-        assert len(stdout) == 6
+        assert len(stdout) == 9
+
+    def test_each_size_reports_the_session_pointer_read_after_agents_and_check(self, tmp_path):
+        status, stdout, _stderr = orchestrate(cost.TemporaryStorage(parent=tmp_path))
+
+        assert status == 0
+        for size_start, size in ((0, "100 MB"), (3, "300 MB"), (6, "1 GB")):
+            agents, check, pointers = stdout[size_start : size_start + 3]
+            assert agents.startswith(f"agents on {size} of stream data: ")
+            assert check.startswith(f"check on {size} of stream data: ")
+            matched = POINTER_RESULT_LINE.match(pointers)
+            assert matched, pointers
+            assert matched.group(1) == size
 
 
 class TestReportFailure:
@@ -567,31 +629,31 @@ class TestReportFailure:
         assert_nothing_left(tmp_path)
 
     def test_later_agents_failure_keeps_earlier_lines(self, tmp_path):
-        measure = FakeMeasure({3: result(status=2)})
+        measure = FakeMeasure({AGENTS_AT_SECOND_SIZE: result(status=2)})
 
         status, stdout, stderr = orchestrate(
             cost.TemporaryStorage(parent=tmp_path), measure=measure
         )
 
         assert status == 1
-        assert [line.split(" of ")[0] for line in stdout] == [
-            "agents on 100 MB", "check on 100 MB"
+        assert [line.split(" of stream data")[0] for line in stdout] == [
+            "agents on 100 MB", "check on 100 MB", f"{POINTER_READ}, on 100 MB"
         ]
         assert stderr[0] == (
             "agents on 300 MB of stream data exited with status 2; no figure was printed for it."
         )
-        assert len(measure.calls) == 3
+        assert len(measure.calls) == AGENTS_AT_SECOND_SIZE
         assert_nothing_left(tmp_path)
 
-    def test_final_check_failure_prints_the_five_lines_before_it(self, tmp_path):
-        measure = FakeMeasure({6: result(status=1)})
+    def test_final_check_failure_prints_the_seven_lines_before_it(self, tmp_path):
+        measure = FakeMeasure({CHECK_AT_THIRD_SIZE: result(status=1)})
 
         status, stdout, stderr = orchestrate(
             cost.TemporaryStorage(parent=tmp_path), measure=measure
         )
 
         assert status == 1
-        assert len(stdout) == 5
+        assert len(stdout) == 7
         assert stderr == [
             "check on 1 GB of stream data exited with status 1; no figure was printed for it.",
             NEXT_STEP_AFTER_REPORT_FAILURE.format(command="check"),
@@ -614,6 +676,45 @@ class TestReportFailure:
             NEXT_STEP_AFTER_REPORT_FAILURE.format(command="agents"),
         ]
         assert len(measure.calls) == 1
+        assert_nothing_left(tmp_path)
+
+
+class TestSessionPointerReadFailure:
+    def test_a_session_pointer_read_failure_is_reported_like_a_report_failure(self, tmp_path):
+        measure = FakeMeasure({3: result(status=1)})
+        generate = FakeGenerate()
+
+        status, stdout, stderr = orchestrate(
+            cost.TemporaryStorage(parent=tmp_path), measure=measure, generate=generate
+        )
+
+        assert status == 1
+        assert [line.split(" of stream data")[0] for line in stdout] == [
+            "agents on 100 MB", "check on 100 MB"
+        ]
+        assert stderr == [
+            f"{POINTER_FAILURE_SUBJECT}, on 100 MB of stream data, exited with status 1; "
+            "no figure was printed for it.",
+            NEXT_STEP_AFTER_POINTER_READ_FAILURE,
+        ]
+        assert len(measure.calls) == 3 and generate.sizes == [100_000_000]
+        assert_nothing_left(tmp_path)
+
+    def test_a_session_pointer_read_ended_by_a_signal_names_the_signal(self, tmp_path):
+        killed = result(status=128 + signal.SIGKILL, signal_number=signal.SIGKILL)
+        measure = FakeMeasure({POINTERS_AT_THIRD_SIZE: killed})
+
+        status, stdout, stderr = orchestrate(
+            cost.TemporaryStorage(parent=tmp_path), measure=measure
+        )
+
+        assert status == 1
+        assert len(stdout) == 8
+        assert stderr == [
+            f"{POINTER_FAILURE_SUBJECT}, on 1 GB of stream data, was ended by signal SIGKILL; "
+            "no figure was printed for it.",
+            NEXT_STEP_AFTER_POINTER_READ_FAILURE,
+        ]
         assert_nothing_left(tmp_path)
 
 
@@ -671,9 +772,10 @@ class TestWriteFailure:
         )
 
         assert status == 1
-        assert len(stdout) == 2 and all(RESULT_LINE.match(line) for line in stdout)
+        assert len(stdout) == 3
+        assert all(RESULT_LINE.match(line) or POINTER_RESULT_LINE.match(line) for line in stdout)
         assert stderr == write_failure_lines("No space left on device", later)
-        assert len(measure.calls) == 2
+        assert len(measure.calls) == 3
         assert_nothing_left(later)
 
     def test_close_failure_of_a_buffered_file_reports_write_failure(self, tmp_path):
@@ -695,7 +797,7 @@ class TestCleanup:
         scenarios = {
             "success": FakeMeasure(),
             "first failure": FakeMeasure({1: result(status=1)}),
-            "last failure": FakeMeasure({6: result(status=1)}),
+            "last failure": FakeMeasure({POINTERS_AT_THIRD_SIZE: result(status=1)}),
             "signal": FakeMeasure({2: result(status=137, signal_number=9)}),
         }
         for name, measure in scenarios.items():

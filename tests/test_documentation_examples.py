@@ -874,3 +874,28 @@ def test_leading_space_and_blank_line_differences_fail():
         assert_example_result(one_example(), "row one\nrow two\n", "", 0)
     with pytest.raises(DocumentError):
         assert_example_result(one_example(), "row one\n\n  row two\n", "", 0)
+
+
+# ── Whole-coverage change: the three shown agents and check blocks end in the statement ─────────
+
+_SHOWN_STATEMENT = (
+    "Files read: 2. Records read: 33. Unreadable lines: 1.\n"
+    "ka-telemetry read logs.jsonl and metrics.jsonl to their end, so no file was left unread.\n"
+    "The figures above leave out what this report could not read.\n"
+)
+
+
+def test_every_paired_example_prints_exactly_its_shown_output():
+    """The three updated blocks end in the statement their command prints (the README's filtered
+    `agents` block, the how-to's `agents` and `check` blocks); every other block keeps its bytes,
+    which `tests/e2e/test_documented_examples.py` holds to the command's real output."""
+    product = Path(__file__).resolve().parent.parent
+    readme = (product / "README.md").read_text(encoding="utf-8")
+    how_to = (product / "docs" / "how-to.md").read_text(encoding="utf-8")
+
+    assert readme.count(_SHOWN_STATEMENT) == 1
+    assert how_to.count(_SHOWN_STATEMENT) == 2
+    # The statement closes each block: the closing fence follows it directly.
+    assert readme.count(_SHOWN_STATEMENT + "```") == 1
+    assert how_to.count(_SHOWN_STATEMENT + "```") == 2
+    assert "does not yet state in every report" not in readme

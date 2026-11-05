@@ -47,7 +47,7 @@
   },
   "context": {
    "returncode": 0,
-   "stdout": "usage: ka-telemetry context [-h] [--json] TRANSCRIPT\n\nReports the current context size of one Claude Code transcript: the input,\ncache-read and cache-write tokens of the last response in it, added together.\nOutput tokens are not part of it.\n\npositional arguments:\n  TRANSCRIPT  path to a transcript file, named <session id>.jsonl\n\noptions:\n  -h, --help  show this help message and exit\n  --json      print the result as JSON instead of a line of text\n",
+   "stdout": "usage: ka-telemetry context [-h] [--json] TRANSCRIPT\n\nReports the current context size of one Claude Code transcript: the input,\ncache-read and cache-write tokens of the last response in it, added together.\nOutput tokens are not part of it.\n\npositional arguments:\n  TRANSCRIPT  path to a transcript file, named <session id>.jsonl\n\noptions:\n  -h, --help  show this help message and exit\n  --json      print the result as JSON instead of text\n",
    "stderr": ""
   },
   "receive": {

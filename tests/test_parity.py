@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
-from e2e.support import api_request_body, child_env, needs_history
+from e2e.support import api_request_body, child_env, without_steps_statement
 
 from ka_telemetry.transcript_notes import SPAN_LINE
 
@@ -195,21 +195,14 @@ def test_no_conversation_text_anywhere():
 # ── provenance and the stored outputs ──────────────────────────────────────
 
 
-def _git(*args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", "-C", str(PRODUCT_ROOT), *args], capture_output=True, text=True, check=False
-    )
-
-
 def test_manifest_names_source_copy_inputs_and_commands():
-    needs_history()
     manifest = _load("manifest.json")
 
     assert re.fullmatch(r"[0-9a-f]{40}", manifest["dev_commit"])
     assert re.fullmatch(r"[0-9a-f]{40}", manifest["copy_commit"])
-    copy_message = _git("log", "-1", "--format=%B", manifest["copy_commit"])
-    assert copy_message.returncode == 0 and manifest["dev_commit"] in copy_message.stdout
-    assert _git("merge-base", "--is-ancestor", manifest["copy_commit"], "HEAD").returncode == 0
+    # What the copy commit's message names, and that it is an ancestor of HEAD, are claims about
+    # history that only a repository holding its history can make: a test the public cut leaves
+    # out makes them.
 
     recorded = {str(p.relative_to(PARITY)) for p in _data_files()}
     assert set(manifest["inputs"]) == recorded
@@ -274,6 +267,11 @@ STEPS_TXT_BEFORE_NO_COST_LINE_SHA256 = (
 STEPS_JSON_SHA256 = "a0531409340651a32ebb18b67c778428c0886e86c4a70671dae85e0e3a538809"
 
 
+# The listing is given to the command by this path, relative to the product root the command runs
+# in, and the statement names it as given.
+LISTING_AS_GIVEN = "tests/parity/agents.json"
+
+
 def _listed_session_ids() -> list[str]:
     """The sessions the curated listing carries, once each, in listing order."""
     ids: list[str] = []
@@ -298,6 +296,35 @@ def _without_statement(stored: str) -> str:
     )
 
 
+RUNS_ADDED_JSON_MEMBERS = (
+    "unreadable_directories",
+    "unreadable_lines",
+    "files_read",
+    "records_read",
+    "files_not_read",
+    "listing_file",
+)
+
+
+def _split_coverage_statement(stored: str) -> tuple[str, list[str]]:
+    """A stored text expectation as its dev text, ending with the no-cost line, and the
+    coverage-statement lines printed under that line (none when there are none)."""
+    lines = stored.splitlines(keepends=True)
+    cut = lines.index(f"{NO_COST_LINE}\n") + 1
+    return "".join(lines[:cut]), [line.rstrip("\n") for line in lines[cut:]]
+
+
+def _without_coverage_members(stored: str) -> str:
+    """A stored `runs` JSON expectation with the coverage members this change adds taken out and
+    nothing else changed, the comma the first of them put on the line before it included."""
+    kept = [
+        line
+        for line in stored.splitlines(keepends=True)
+        if not re.match(rf'^    "({"|".join(RUNS_ADDED_JSON_MEMBERS)})": ', line)
+    ]
+    return re.sub(r',(\n  \},\n  "rows")', r"\1", "".join(kept))
+
+
 def _dev_table_blocks(text: str) -> tuple[list[str], list[list[str]]]:
     """Dev's table as its three header lines and its row blocks, each block a list of lines."""
     lines = text.rstrip("\n").split("\n")
@@ -319,7 +346,8 @@ GONE = "gone"
 
 
 def adjusted_runs_table(text: str | None = None, listed: list[str] | None = None) -> str:
-    text = _without_statement(_stored("expected/runs.txt")) if text is None else text
+    stored = _without_statement(_stored("expected/runs.txt")) if text is None else text
+    text, statement = _split_coverage_statement(stored) if NO_COST_LINE in stored else (stored, [])
     # the one line this package adds under the table; dev printed none
     body, _, note = text.rstrip("\n").rpartition("\n")
     header, blocks = _dev_table_blocks(body if note == NO_COST_LINE else text)
@@ -355,7 +383,8 @@ def adjusted_runs_table(text: str | None = None, listed: list[str] | None = None
     lines = [POPULATION_NOW, SPAN_LINE, coverage, header[2], ""]
     for block in kept:
         lines += [*block, ""]
-    return "\n".join(lines) + (f"{NO_COST_LINE}\n" if note == NO_COST_LINE else "")
+    table = "\n".join(lines) + (f"{NO_COST_LINE}\n" if note == NO_COST_LINE else "")
+    return table + "".join(f"{line}\n" for line in statement)
 
 
 def adjusted_runs_json() -> str:
@@ -393,10 +422,16 @@ def adjusted_runs_json() -> str:
     }
     document["coverage"] = {}
     for key, value in figures.items():
+        if key in RUNS_ADDED_JSON_MEMBERS or key in ("listed", "named"):
+            continue
         document["coverage"][key] = value
-        if key == "unreadable_ids" and ids:
+        if key == "unreadable_ids":
             # the transcripts the reference named are not in this data set: their reason is gone
             document["coverage"]["unreadable_reasons"] = [GONE] * len(ids)
+    document["coverage"]["listed"] = figures["listed"]
+    document["coverage"]["named"] = figures["named"]
+    for key in RUNS_ADDED_JSON_MEMBERS:
+        document["coverage"][key] = coverage[key]
     members = {key: value for key, value in document.items() if key != "population"}
     ordered = {"population": document["population"], "span": SPAN_LINE, **members}
     return json.dumps(ordered, indent=2) + "\n"
@@ -432,13 +467,14 @@ def commands(installed: InstalledProduct, parity_home: Path):
             capture_output=True,
             text=True,
             check=False,
+            cwd=PRODUCT_ROOT,
             env=child_env(parity_home),
         )
         assert done.returncode == 0, done.stderr
         return done.stdout
 
     named = [arg for session in _load("named_sessions.json") for arg in ("--session", session)]
-    runs = ("runs", "--agents-json", str(PARITY / "agents.json"), "--projects-root", str(PROJECTS))
+    runs = ("runs", "--agents-json", LISTING_AS_GIVEN, "--projects-root", str(PROJECTS))
     steps = ("steps", "--projects-root", str(PROJECTS))
     return {
         "runs.txt": run(*runs, *named),
@@ -509,14 +545,14 @@ def test_steps_parity_expectations_gain_the_statement_once_as_the_second_line_an
 
 
 def test_runs_parity_text_expectation_gains_only_the_no_cost_line():
-    stored = _without_statement(_stored("expected/runs.txt"))
+    stored, _ = _split_coverage_statement(_without_statement(_stored("expected/runs.txt")))
     lines = stored.splitlines(keepends=True)
     before = "".join(lines[:-1])
 
     assert lines[-1] == f"{NO_COST_LINE}\n"
     assert hashlib.sha256(before.encode()).hexdigest() == RUNS_TXT_BEFORE_NO_COST_LINE_SHA256
     assert "ka-telemetry agents" not in stored
-    stored_json = _without_statement(_stored("expected/runs.json"))
+    stored_json = _without_coverage_members(_without_statement(_stored("expected/runs.json")))
     assert hashlib.sha256(stored_json.encode()).hexdigest() == RUNS_JSON_SHA256
 
 
@@ -531,15 +567,83 @@ def _without_step_spans(stored: str) -> str:
 
 
 def test_steps_parity_text_expectation_gains_only_the_no_cost_line():
-    stored = _without_step_spans(_stored("expected/steps.txt"))
+    stored, _ = _split_coverage_statement(_without_step_spans(_stored("expected/steps.txt")))
     lines = stored.splitlines(keepends=True)
     before = "".join(lines[:-1])
 
     assert lines[-1] == f"{NO_COST_LINE}\n"
     assert hashlib.sha256(before.encode()).hexdigest() == STEPS_TXT_BEFORE_NO_COST_LINE_SHA256
     assert "ka-telemetry agents" not in stored
-    stored_json = _without_step_spans(_stored("expected/steps.json"))
+    stored_json = _without_step_spans(without_steps_statement(_stored("expected/steps.json")))
     assert hashlib.sha256(stored_json.encode()).hexdigest() == STEPS_JSON_SHA256
+
+
+def test_steps_reference_output_figures_reproduce_and_the_stored_diff_adds_only_coverage_lines():
+    text, statement = _split_coverage_statement(_stored("expected/steps.txt"))
+    stored = json.loads(_stored("expected/steps.json"))
+    (run,) = stored["runs"]
+    coverage = stored["coverage"]
+
+    assert statement == [
+        "Files read (journals, agent transcripts and meta files): 21. Records read: 415. "
+        "Unreadable lines: 0 in agent transcripts and 0 in journals.",
+        "Everything the figures above come from was read, with no line unreadable.",
+        "To point at the per-agent report for each session that sent telemetry, ka-telemetry "
+        "looked for ~/.ka-telemetry/logs.jsonl, and nothing was there.",
+    ]
+    assert (coverage["files_read"], coverage["records_read"], coverage["files_not_read"]) == (
+        21, 415, [],
+    )
+    assert run["coverage"]["files_read"] == coverage["files_read"]
+    assert run["coverage"]["records_read"] == coverage["records_read"]
+    assert stored["unreadable_directories"] == []
+    # every figure the older expectation held is still there, and what was added is coverage only
+    older_lines = _without_step_spans(text).splitlines(keepends=True)
+    assert older_lines[-1] == f"{NO_COST_LINE}\n"
+    before = "".join(older_lines[:-1])
+    assert hashlib.sha256(before.encode()).hexdigest() == STEPS_TXT_BEFORE_NO_COST_LINE_SHA256
+    older_json = _without_step_spans(without_steps_statement(_stored("expected/steps.json")))
+    assert hashlib.sha256(older_json.encode()).hexdigest() == STEPS_JSON_SHA256
+
+
+def test_runs_reference_output_figures_reproduce_and_the_stored_diff_adds_only_coverage_lines():
+    # The figures come from the spec's definitions, never from the report: one file per run read,
+    # and the records are those transcripts' non-blank lines less the unreadable ones (none here).
+    # A run whose transcript was never found names no file and keeps the report from saying
+    # everything was read (CP-989, Locked Answer Gap 9).
+    text, statement = _split_coverage_statement(_stored("expected/runs.txt"))
+    stored = json.loads(_stored("expected/runs.json"))
+    coverage = stored["coverage"]
+    read_ids = list(dict.fromkeys(row["session_id"] for row in stored["rows"]))
+    transcripts = [sorted(PROJECTS.glob(f"*/{session_id}.jsonl")) for session_id in read_ids]
+    assert all(len(found) == 1 for found in transcripts)
+    records = sum(
+        1 for (found,) in transcripts for line in found.read_text().splitlines() if line.strip()
+    )
+    never_found = [i for i in coverage["unreadable_ids"] if not list(PROJECTS.glob(f"*/{i}.jsonl"))]
+
+    assert never_found == coverage["unreadable_ids"] and never_found
+    assert statement == [
+        f"The list of background runs was read from {LISTING_AS_GIVEN}.",
+        f"Transcripts read: {len(read_ids)}. Records read: {records}. Unreadable lines: 0.",
+        "The figures above leave out what this report could not read.",
+        "To point at the per-agent report for each session that sent telemetry, ka-telemetry "
+        "looked for ~/.ka-telemetry/logs.jsonl, and nothing was there.",
+    ]
+    assert (
+        coverage["files_read"],
+        coverage["records_read"],
+        coverage["files_not_read"],
+        coverage["unreadable_lines"],
+        coverage["listing_file"],
+    ) == (len(read_ids), records, [], 0, LISTING_AS_GIVEN)
+    # every figure the older expectation held is still there, and what was added is coverage only
+    older_lines = text.splitlines(keepends=True)
+    assert older_lines[-1] == f"{NO_COST_LINE}\n"
+    before = "".join(_without_statement("".join(older_lines[:-1])))
+    assert hashlib.sha256(before.encode()).hexdigest() == RUNS_TXT_BEFORE_NO_COST_LINE_SHA256
+    older_json = _without_coverage_members(_without_statement(_stored("expected/runs.json")))
+    assert hashlib.sha256(older_json.encode()).hexdigest() == RUNS_JSON_SHA256
 
 
 def test_context_size_equals_dev_for_every_transcript(commands):
@@ -560,15 +664,28 @@ def test_library_readers_equal_the_command_output(commands, monkeypatch):
     ledger = run_usage.read_runs(
         (PARITY / "agents.json").read_text(), _load("named_sessions.json"), reader
     )
-    assert run_usage.render(ledger) == commands["runs.txt"]
-    assert run_usage.render_json(ledger) + "\n" == commands["runs.json"]
+    pointer = run_usage.report_pointer_reading(ledger, reader)
+    shown = run_usage.render(
+        ledger,
+        matched_sessions=pointer.matched_sessions,
+        listing_file=LISTING_AS_GIVEN,
+        pointer_read=pointer,
+    )
+    assert shown == commands["runs.txt"]
+    assert run_usage.render_json(ledger, listing_file=LISTING_AS_GIVEN) + "\n" == (
+        commands["runs.json"]
+    )
 
     steps_reader = flow_usage.build_reader(PROJECTS)
     readings = [
         flow_usage.read_run(run, steps_reader.files)
         for run in flow_usage.flow_runs(steps_reader.projects_root, steps_reader.files)
     ]
-    assert flow_usage.render(readings) == commands["steps.txt"]
+    steps_pointer = flow_usage.report_pointer_reading(readings, steps_reader)
+    shown_steps = flow_usage.render(
+        readings, matched_sessions=steps_pointer.matched_sessions, pointer_read=steps_pointer
+    )
+    assert shown_steps == commands["steps.txt"]
     assert flow_usage.render_json(readings) + "\n" == commands["steps.json"]
 
     stored = _load("expected/context_sizes.json")
@@ -614,9 +731,11 @@ def test_an_off_by_one_figure_fails_and_shows_a_diff(commands):
 
 
 def test_spend_and_span_are_never_normalized():
-    dev_table = _stored("expected/runs.txt").rstrip("\n").rpartition("\n")[0]  # without the note
+    dev_text, _ = _split_coverage_statement(_stored("expected/runs.txt"))
+    dev_table = dev_text.rstrip("\n").rpartition("\n")[0]  # without the note
     stored_blocks = _dev_table_blocks(dev_table)[1]
-    _, kept = _dev_table_blocks(adjusted_runs_table().rstrip("\n").rpartition("\n")[0])
+    adjusted_text, _ = _split_coverage_statement(adjusted_runs_table())
+    _, kept = _dev_table_blocks(adjusted_text.rstrip("\n").rpartition("\n")[0])
     first_seen = {}
     for block in stored_blocks:
         first_seen.setdefault(_session_of_block(block), block)

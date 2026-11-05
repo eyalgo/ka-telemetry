@@ -528,7 +528,13 @@ class _Observer:
 
     def wrap_usage_records(self, original):
         def usage_records(
-            path, files, *, unreadable_lines=None, response_scope=None, row_key=None
+            path,
+            files,
+            *,
+            unreadable_lines=None,
+            records_read=None,
+            response_scope=None,
+            row_key=None,
         ):
             call = _ObservedCall(Path(path))
             self.calls.append(call)
@@ -536,6 +542,7 @@ class _Observer:
                 path,
                 files,
                 unreadable_lines=unreadable_lines,
+                records_read=records_read,
                 response_scope=response_scope,
                 row_key=row_key,
             )

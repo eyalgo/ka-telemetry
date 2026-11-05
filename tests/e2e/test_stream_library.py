@@ -17,6 +17,8 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from e2e.test_stream_coverage import base_command_result
+
 from e2e.support import DATA_SET, run
 from e2e.test_stream_parity import (
     MISMATCH_CAUSES,
@@ -95,7 +97,7 @@ def _library(
 
 
 def _cli_json(installed, home, *arguments: str) -> dict:
-    done = run(installed, *arguments, "--json", home=home)
+    done = base_command_result(run(installed, *arguments, "--json", home=home), cwd=home)
     assert done.returncode == 0, done.stderr
     return json.loads(done.stdout)
 
@@ -384,7 +386,9 @@ def test_missing_logs_is_distinct_from_missing_metrics(installed, tmp_path):
         "skipped_lines": 0,
         "metrics_check": [],
     }
-    missing = run(installed, "check", "--dir", str(no_logs), "--json", home=home)
+    missing = base_command_result(
+        run(installed, "check", "--dir", str(no_logs), "--json", home=home), cwd=home
+    )
     document = json.loads(missing.stdout)
     assert (document["state"], document["directory"]) == ("nothing_received", str(no_logs))
     assert "rows" not in document and "metrics_check" not in document

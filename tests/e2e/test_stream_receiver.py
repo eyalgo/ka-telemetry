@@ -11,9 +11,9 @@ closed) waits until the test says go. Neither `Store.append` nor the handler is 
 under test runs as shipped, and the barrier only holds one of its own file operations still.
 
 Both scenarios are also run against the receiver as it stood in the commit this one was copied
-from (`91d580f`), loaded from `git show 91d580f:otel_receiver.py` into a scratch directory. It
-keeps the address and loses the record being written, and the tests assert exactly that, so each
-test that passes for the package is one that fails for the copy.
+from (`91d580f`), which the `copy_commit_receiver` baseline holds and which is loaded from a copy
+in a scratch directory. It keeps the address and loses the record being written, and the tests
+assert exactly that, so each test that passes for the package is one that fails for the copy.
 """
 
 from __future__ import annotations
@@ -23,17 +23,14 @@ import importlib.util
 import json
 import pathlib
 import queue
-import subprocess
 import threading
 from pathlib import Path
 
 import pytest
-from e2e.support import needs_history
+from e2e.support import held_baseline
 
 from ka_telemetry import receiver
 
-PRODUCT_ROOT = Path(__file__).resolve().parent.parent.parent
-COPY_COMMIT = "91d580f"
 ADDRESS = "owner@example.com"
 
 _REAL_OPEN = pathlib.Path.open
@@ -123,19 +120,9 @@ def barrier(monkeypatch) -> IoBarrier:
 
 
 def _copy_commit_receiver(scratch: Path):
-    """The receiver as it stood at the copy commit, loaded from a file in a scratch directory.
-    Command:
-    `git -C <product> show 91d580f:otel_receiver.py > <scratch>/copy_commit_receiver.py`."""
-    needs_history()
-    shown = subprocess.run(
-        ["git", "-C", str(PRODUCT_ROOT), "show", f"{COPY_COMMIT}:otel_receiver.py"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert shown.returncode == 0, shown.stderr
-    source = scratch / "copy_commit_receiver.py"
-    source.write_text(shown.stdout)
+    """The receiver as it stood at the copy commit: the `copy_commit_receiver` baseline, copied
+    into `scratch` and loaded from there."""
+    source = held_baseline("copy_commit_receiver", scratch) / "otel_receiver.py"
     spec = importlib.util.spec_from_file_location("copy_commit_receiver", source)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

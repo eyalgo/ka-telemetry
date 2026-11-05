@@ -636,20 +636,29 @@ def test_metric_1_agrees_with_the_suite_parity_comparisons(tmp_path):
 
 def test_metric_1_agrees_with_the_parity_tests_on_a_figure_the_adjustments_recompute(tmp_path):
     """CP-546: the runs table's Coverage `read` changed by one fails the suite's parity tests, as
-    the spec's own verification ran them (the whole of `tests/test_parity.py`, in a clone, because
-    one of its tests reads a commit of the product's history), and so it fails metric 1 too."""
-    checkout = tmp_path / "clone"
-    subprocess.run(["git", "clone", "--quiet", str(PRODUCT_ROOT), str(checkout)], check=True)
-    shutil.copytree(PRODUCT_ROOT, checkout, ignore=NOT_COPIED, dirs_exist_ok=True)
+    the spec's own verification ran them (the whole of `tests/test_parity.py`), and so it fails
+    metric 1 too. The copy is made without git data and needs none: there is no clone, and no
+    reason for one. The parity tests pass on it before the edit (CP-1054), so their failure after
+    it is the edit's and nothing else's."""
+    checkout = scratch_copy(tmp_path)
+
+    def run_parity_tests() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                "tests/test_parity.py",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=worker_env(),
+            cwd=checkout,
+        )
+
+    before_the_edit = run_parity_tests()
+    assert before_the_edit.returncode == 0, before_the_edit.stdout
     edit(checkout / "tests/parity/expected/runs.txt", one_more)
-    parity_tests = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests/test_parity.py"],
-        capture_output=True,
-        text=True,
-        check=False,
-        env=worker_env(),
-        cwd=checkout,
-    )
+    parity_tests = run_parity_tests()
     metric_1 = run_worker_process(1, checkout, cwd=tmp_path)
     assert (metric_1.holds, parity_tests.returncode == 0) == (False, False), parity_tests.stdout
 
@@ -4010,7 +4019,7 @@ def python_facts(path: str) -> dict | None:
 def a_permissive_python() -> str | None:
     """A real Python 3.11 or later that is not a virtual environment and carries no marker, among
     the ones the release check looks at and the ones pyenv keeps."""
-    pyenv = sorted(Path.home().glob(".pyenv/versions/*/bin/python3"))
+    pyenv = sorted(Path.home().glob(".pyenv/versions/*/bin/python3"))  # test-isolation: allowed — owed: this helper looks for a real Python to copy under the home of whoever runs the suite, and the suite is not yet handed one
     for path in [
         release_metrics.running_base_python(),
         *release_metrics.path_python_candidates(os.environ),

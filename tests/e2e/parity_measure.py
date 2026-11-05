@@ -39,6 +39,7 @@ from test_parity import (
     _dev_table_blocks,
     _listed_session_ids,
     _session_of_block,
+    _split_coverage_statement,
     _without_statement,
     adjusted_runs_json,
     adjusted_runs_table,
@@ -149,6 +150,8 @@ def _runs_table_rows(text: str) -> tuple[str, list[list[str]]]:
     """A runs table's Coverage line and its row blocks, read past the span statement and the
     closing no-cost line, the way the accepted adjustments read the stored table."""
     unstated = _without_statement(text)
+    if NO_COST_LINE in unstated:
+        unstated, _ = _split_coverage_statement(unstated)
     body, _, note = unstated.rstrip("\n").rpartition("\n")
     header, blocks = _dev_table_blocks(body if note == NO_COST_LINE else unstated)
     return (header[1] if len(header) > 1 else ""), blocks
@@ -302,16 +305,21 @@ def measure(invoke: Invoker, *, parity_root: Path, stream_root: Path) -> list[Di
 
     # Each label's expectation, the file it comes from and what the printed text is reduced to
     # before the two are compared: nothing but the declared additions comes out (see the
-    # `test_stream_parity` helpers), and every other byte is held to the stored output.
+    # `test_stream_parity` helpers), and every other byte is held to the stored output. The
+    # listing `runs` names is the one input given by an absolute path here; the stored statement
+    # names it as the product's own relative path.
+    listing_as_stored = lambda text: text.replace(  # noqa: E731
+        str(parity_root / "agents.json"), f"tests/{parity_root.name}/agents.json"
+    )
     comparisons = {
         "steps": ("steps.txt", parity_root, stored["steps"], lambda text: text),
         "steps --json": ("steps.json", parity_root, stored["steps --json"], lambda text: text),
-        "runs": ("runs.txt", parity_root, adjusted_runs_table(), lambda text: text),
+        "runs": ("runs.txt", parity_root, adjusted_runs_table(), listing_as_stored),
         "runs --json": (
             "runs.json",
             parity_root,
             _runs_json_with_all_four_fields_cleared(),
-            lambda text: text,
+            listing_as_stored,
         ),
         "agents": (
             "agents.txt",

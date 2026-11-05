@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure what it costs `ka-telemetry agents` and `ka-telemetry check` to read stream files.
+"""Measure what it costs `agents`, `check` and the session pointers to read stream files.
 
 Run as `python3 tools/measure_stream_cost.py` from the top directory of a copy of this repository.
 
@@ -8,7 +8,9 @@ WHY THIS EXISTS
     the files only grow. The how-to used to say a report "takes a minute or more" on gigabytes
     without a measurement behind it. This script makes the measurement: it generates stream data at
     three sizes, runs each report on each size as a child process of its own, and prints the peak
-    memory and the time of every run.
+    memory and the time of every run. The read `runs` and `steps` make of `logs.jsonl` to point each
+    session at its cost is measured the same way, in a child of its own that calls
+    `transcript_notes.matched_sessions`, and prints a line after `agents` and `check`.
 
     It stands outside the package on purpose. The reports are measured as a user runs them, through
     the module entry point, and nothing is added to the reader to be able to watch it.
@@ -36,7 +38,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, TextIO
 
-__version__ = "0.1.0"
+__version__ = "0.3.0"
 
 DEFAULT_SIZES_BYTES = (100_000_000, 300_000_000, 1_000_000_000)
 
@@ -46,6 +48,8 @@ METRICS_FILE_NAME = "metrics.jsonl"
 BYTES_PER_MEGABYTE = 1_000_000
 BYTES_PER_GIGABYTE = 1_000_000_000
 REPORTS = ("agents", "check")
+SESSION_POINTER_READ = "session-pointers"
+MEASURED = (*REPORTS, SESSION_POINTER_READ)
 INTERRUPTED_STATUS = 130
 _BYTES_PER_KIBIBYTE = 1024
 _SIGNAL_EXIT_OFFSET = 128
@@ -66,6 +70,22 @@ _SESSIONS = (
     ("00000000-0000-4000-8000-000000000004", "claude-synthetic-small", "agent", "builder"),
 )
 _REQUEST_COST_USD = 0.0125
+_SESSION_IDS = tuple(session[0] for session in _SESSIONS)
+
+# What the session-pointer child runs: the lookup `runs` and `steps` make, through the real file
+# port. It exits 0 when every asked session matched, so a read that answers "no match" for a
+# failure is a failed run and not a small figure.
+_SESSION_POINTER_ENTRY = """
+import sys
+from pathlib import Path
+
+from ka_telemetry import stream_usage, transcript_notes
+
+directory, *sessions = sys.argv[1:]
+reader = stream_usage.Reader(files=stream_usage.Files(), directory=Path(directory))
+matched = transcript_notes.matched_sessions(sessions, reader)
+sys.exit(0 if matched == tuple(sessions) else 3)
+"""
 
 
 # ── The pair generator ───────────────────────────────────────────────────────
@@ -245,6 +265,21 @@ class ChildProcesses:
             return  # already ended and collected
 
 
+def _child_argv(measured: str, directory: Path) -> list[str]:
+    """The command one measured run starts: a report through the module entry point, or the
+    session-pointer read through a small entry that asks for the generated sessions."""
+    interpreter = str(Path(sys.executable).absolute())
+    if measured == SESSION_POINTER_READ:
+        return [
+            interpreter, "-E", "-S", "-B", "-c", _SESSION_POINTER_ENTRY,
+            str(directory.absolute()), *_SESSION_IDS,
+        ]
+    return [
+        interpreter, "-E", "-S", "-B", "-m", "ka_telemetry",
+        measured, "--dir", str(directory.absolute()),
+    ]
+
+
 def measure_report(
     report: str,
     directory: Path,
@@ -254,7 +289,8 @@ def measure_report(
     processes: ChildProcesses,
     clock: Callable[[], float],
 ) -> ReportRun:
-    """Run `report` on the pair in `directory` as a child of its own and measure that child.
+    """Run `report` (a report, or the session-pointer read) on the pair in `directory` as a child of
+    its own and measure that child.
 
     The child is the interpreter running this script, started by absolute path with no shell and no
     PATH lookup, so the `ka_telemetry` beside this script is the one measured and never one
@@ -262,13 +298,8 @@ def measure_report(
     script's own. Time runs from just before the launch to the exit being collected. If the wait is
     interrupted the child is ended and collected before the interruption continues.
     """
-    argv = [
-        str(Path(sys.executable).absolute()),
-        "-E", "-S", "-B", "-m", "ka_telemetry",
-        report,
-        "--dir", str(directory.absolute()),
-    ]
     started = clock()
+    argv = _child_argv(report, directory)
     pid = processes.start(argv, cwd=checkout_root, stdout_path=output_path)
     try:
         ended = processes.wait(pid)
@@ -306,7 +337,53 @@ _REPORT_FAILURE_NEXT_STEP = (
     "If {command} wrote an error above this line, resolve it, then run "
     "python3 tools/measure_stream_cost.py again."
 )
-_WRITE_FAILURE = "Could not write the stream data: {reason}"
+
+# The session-pointer read is named in prose, so its four strings are whole sentences of their own
+# and take no command name.
+_SESSION_POINTER_RESULT_LINE = (
+    "The read of logs.jsonl by ka-telemetry runs and ka-telemetry steps, on {size} of stream data: "
+    "peak memory {memory:.1f} MB, time {seconds:.1f} s"
+)
+_SESSION_POINTER_EXIT_FAILURE = (
+    "The run measuring the read of logs.jsonl by ka-telemetry runs and ka-telemetry steps, "
+    "on {size} of stream data, exited with status {status}; no figure was printed for it."
+)
+_SESSION_POINTER_SIGNAL_FAILURE = (
+    "The run measuring the read of logs.jsonl by ka-telemetry runs and ka-telemetry steps, "
+    "on {size} of stream data, was ended by signal {signal}; no figure was printed for it."
+)
+_SESSION_POINTER_FAILURE_NEXT_STEP = (
+    "If the run measuring the read of logs.jsonl wrote an error above this line, resolve it, "
+    "then run python3 tools/measure_stream_cost.py again."
+)
+
+
+@dataclass(frozen=True)
+class _Wording:
+    """The four strings one measured run is reported in."""
+
+    result_line: str
+    exit_failure: str
+    signal_failure: str
+    failure_next_step: str
+
+
+_REPORT_WORDING = _Wording(
+    _RESULT_LINE, _EXIT_FAILURE, _SIGNAL_FAILURE, _REPORT_FAILURE_NEXT_STEP
+)
+_SESSION_POINTER_WORDING = _Wording(
+    _SESSION_POINTER_RESULT_LINE,
+    _SESSION_POINTER_EXIT_FAILURE,
+    _SESSION_POINTER_SIGNAL_FAILURE,
+    _SESSION_POINTER_FAILURE_NEXT_STEP,
+)
+
+
+def _wording_of(measured: str) -> _Wording:
+    return _SESSION_POINTER_WORDING if measured == SESSION_POINTER_READ else _REPORT_WORDING
+
+
+_WRITE_FAILURE ="Could not write the stream data: {reason}"
 _WRITE_FAILURE_NEXT_STEP = (
     "Check that {directory} can be written to and has more than 1 GB free, then run "
     "python3 tools/measure_stream_cost.py again."
@@ -321,7 +398,7 @@ def size_label(size_bytes: int) -> str:
 
 
 def format_result_line(report: str, size_bytes: int, run: ReportRun) -> str:
-    return _RESULT_LINE.format(
+    return _wording_of(report).result_line.format(
         command=report,
         size=size_label(size_bytes),
         memory=megabytes_of(run.peak_resident_bytes),
@@ -366,15 +443,20 @@ def _report_write_failure(error: OSError, storage: TemporaryStorage, stderr: Tex
 
 def _report_report_failure(report: str, size_bytes: int, run: ReportRun, stderr: TextIO) -> int:
     size = size_label(size_bytes)
+    wording = _wording_of(report)
     if run.signal_number is None:
-        stderr.write(_EXIT_FAILURE.format(command=report, size=size, status=run.status) + "\n")
+        stderr.write(
+            wording.exit_failure.format(command=report, size=size, status=run.status) + "\n"
+        )
     else:
         try:
             signal_name = signal.Signals(run.signal_number).name
         except ValueError:
             signal_name = str(run.signal_number)
-        stderr.write(_SIGNAL_FAILURE.format(command=report, size=size, signal=signal_name) + "\n")
-    stderr.write(_REPORT_FAILURE_NEXT_STEP.format(command=report) + "\n")
+        stderr.write(
+            wording.signal_failure.format(command=report, size=size, signal=signal_name) + "\n"
+        )
+    stderr.write(wording.failure_next_step.format(command=report) + "\n")
     return 1
 
 
@@ -387,7 +469,8 @@ def run_measurements(
     stdout: TextIO,
     stderr: TextIO,
 ) -> int:
-    """Generate each size, run `agents` then `check` on it one at a time, print one line per run.
+    """Generate each size, run `agents`, `check` and the session-pointer read on it one at a time,
+    print one line per run.
 
     Sizes run smallest first as given. The first failed report or unwritable file stops the run
     after the lines already printed, and the temporary root is removed however the run ends,
@@ -400,7 +483,7 @@ def run_measurements(
             size_directory = root / str(size_bytes)
             storage.make_directory(size_directory)
             generate(size_directory, size_bytes)
-            for report in REPORTS:
+            for report in MEASURED:
                 run = measure(report, size_directory, output_path=size_directory / f"{report}.out")
                 if run.status != 0:
                     return _report_report_failure(report, size_bytes, run, stderr)
@@ -449,7 +532,8 @@ def status_of(run: Callable[[], int]) -> int:
 
 
 def main() -> int:
-    """Measure both reports at the three default sizes. It takes no argument and adds no option."""
+    """Measure both reports and the session-pointer read at the three default sizes. It takes no
+    argument and adds no option."""
     checkout_root = Path(__file__).resolve().parent.parent
     arguments = default_arguments(checkout_root=checkout_root, environ=os.environ)
     return status_of(lambda: run_measurements(**arguments))

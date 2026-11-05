@@ -10,6 +10,7 @@ assert the properties the rules fix, and pin a string only where the rule fixes 
 
 from __future__ import annotations
 
+
 import hashlib
 import json
 import os
@@ -19,6 +20,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
+
+from e2e.test_stream_coverage import base_command_output
 
 from e2e.support import DATA_SET, api_request_body, diff, run
 from e2e.test_stream_parity import (
@@ -34,6 +37,7 @@ from e2e.test_stream_parity import (
     NO_METRIC_STORED_LINE,
     SKIPPED_LINES_MEMBER,
     UNREADABLE_COUNT_MEMBER,
+    REFERENCE_COVERAGE_TEXT,
     _cut_declared_member,
     _totals_block,
     agents_text_without_declared_lines,
@@ -68,6 +72,41 @@ def _unopenable_metrics_statement(directory: Path, reason: str) -> str:
         "No session was checked in the totals check. "
         "Run this command again once metrics.jsonl can be read."
     )
+
+
+def _logs_unread_metrics_absent(reason: str, state: str = "unopenable") -> tuple[str, dict]:
+    """The coverage line and the `coverage` member where `logs.jsonl` cannot be read and
+    `metrics.jsonl` is not there, written out from `change_text.md` and `change_spec.md`."""
+    line = (
+        f"Coverage: 0 of 2 files read. Not read: logs.jsonl ({reason}). "
+        "No metrics.jsonl was found. Unreadable lines: 0."
+    )
+    member = {
+        "files_read": 0,
+        "files_not_read": [
+            {"file": "logs.jsonl", "state": state, "reason": reason},
+            {"file": "metrics.jsonl", "state": "nothing_received", "reason": None},
+        ],
+        "unreadable_records": 0,
+    }
+    return line, member
+
+
+def _both_unread(reason: str = "Permission denied") -> tuple[str, dict]:
+    """The same where both files cannot be looked at: both are `uninspectable`."""
+    line = (
+        f"Coverage: 0 of 2 files read. Not read: logs.jsonl ({reason}) and "
+        f"metrics.jsonl ({reason}). Unreadable lines: 0."
+    )
+    member = {
+        "files_read": 0,
+        "files_not_read": [
+            {"file": "logs.jsonl", "state": "uninspectable", "reason": reason},
+            {"file": "metrics.jsonl", "state": "uninspectable", "reason": reason},
+        ],
+        "unreadable_records": 0,
+    }
+    return line, member
 
 
 def _undetermined_metrics_statement(directory: Path, reason: str) -> str:
@@ -175,10 +214,10 @@ def test_compare_text_has_one_marking_and_unchanged_block(installed, home):
     done = _agents(installed, home, DATA_SET, "--prefix", PREFIX, "--compare", *COMPARISON)
 
     assert done.returncode == 0, done.stderr
-    _marking_follows_total(done.stdout)
+    _marking_follows_total(base_command_output(done))
     stored = _stored("compare.txt")
     block = stored[stored.index("--compare ") :]
-    assert done.stdout[done.stdout.index("--compare ") :] == block
+    assert base_command_output(done)[base_command_output(done).index("--compare ") :] == block
 
 
 @pytest.mark.parametrize(
@@ -206,9 +245,11 @@ def test_check_text_marking_is_last_line_exactly_once(installed, home):
     done = _check(installed, home, DATA_SET)
 
     assert done.returncode == 0, done.stderr
-    lines = done.stdout.splitlines()
+    lines = base_command_output(done).splitlines()
     assert "estimate" in lines[-1], f"CP-288: the marking is the last line of check: {lines[-1]!r}"
-    assert len(_estimate_lines(done.stdout)) == 1, "CP-288: the marking is printed once"
+    assert len(_estimate_lines(base_command_output(
+        done
+    ))) == 1, "CP-288: the marking is printed once"
     assert lines[0] == CHECK_LOGS_COVERAGE.format(n=1), "CP-356: the logs.jsonl count stands first"
     assert lines[1].startswith("Totals check")
 
@@ -222,18 +263,18 @@ def test_check_without_metrics_or_without_sessions_prints_no_marking(installed, 
 
     assert missing.returncode == 0 and empty.returncode == 0
     # CP-358: an absent file no longer skips the check, so the session it names gets the marking.
-    assert missing.stdout.splitlines()[0] == _absent_line(without_metrics)
-    assert missing.stdout.splitlines()[-1] == COST_MARKING
-    assert NO_SESSIONS_LINE in empty.stdout.splitlines()
-    assert "estimate" not in empty.stdout
+    assert base_command_output(missing).splitlines()[0] == _absent_line(without_metrics)
+    assert base_command_output(missing).splitlines()[-1] == COST_MARKING
+    assert NO_SESSIONS_LINE in base_command_output(empty).splitlines()
+    assert "estimate" not in base_command_output(empty)
 
 
 def test_marking_text_is_identical_in_agents_and_check(installed, home):
     agents = _agents(installed, home, DATA_SET, "--prefix", PREFIX)
     check = _check(installed, home, DATA_SET)
 
-    (in_agents,) = _estimate_lines(agents.stdout)
-    in_check = check.stdout.splitlines()[-1]
+    (in_agents,) = _estimate_lines(base_command_output(agents))
+    in_check = base_command_output(check).splitlines()[-1]
     assert in_agents == in_check
     assert "estimate" in in_agents and "US dollars" in in_agents and "None is a bill" in in_agents
     assert in_agents == COST_MARKING
@@ -255,7 +296,7 @@ def test_agents_json_carries_cost_estimate_note_last(installed, home, arguments)
     done = _agents(installed, home, DATA_SET, "--prefix", PREFIX, "--json", *arguments)
 
     assert done.returncode == 0, done.stderr
-    document = json.loads(done.stdout)
+    document = json.loads(base_command_output(done))
     assert list(document)[-1] == COST_NOTE_MEMBER, "CP-289: the cost note is the last member"
     assert isinstance(document[COST_NOTE_MEMBER], str)
     assert document[COST_NOTE_MEMBER] == COST_MARKING, "CP-289: the note is the marking"
@@ -267,7 +308,7 @@ def test_agents_json_note_with_the_compare_member_stands_after_it(installed, hom
         installed, home, DATA_SET, "--prefix", PREFIX, "--json", "--compare", *COMPARISON
     )
 
-    keys = list(json.loads(done.stdout))
+    keys = list(json.loads(base_command_output(done)))
     assert keys[-2:] == ["compare", COST_NOTE_MEMBER]
 
 
@@ -302,7 +343,7 @@ def test_agents_json_carries_the_note_without_metrics(installed, home, tmp_path,
 def test_check_json_carries_the_same_member_only_for_non_empty_metrics_check(
     installed, home, tmp_path
 ):
-    with_sessions = json.loads(_check(installed, home, DATA_SET, "--json").stdout)
+    with_sessions = json.loads(base_command_output(_check(installed, home, DATA_SET, "--json")))
     no_metrics = _stream(tmp_path / "no-metrics", [_request_line("s")])
     no_sessions = _stream(tmp_path / "no-sessions", [], [NO_COST_EXPORT])
 
@@ -315,7 +356,7 @@ def test_check_json_carries_the_same_member_only_for_non_empty_metrics_check(
     ]
     assert with_sessions[COST_NOTE_MEMBER] == COST_MARKING
     absent = {"state": "nothing_received"}
-    missing_document = json.loads(missing.stdout)
+    missing_document = json.loads(base_command_output(missing))
     # CP-359: an absent file lists its sessions, so the member and the marking stand beside it.
     assert list(missing_document) == list(with_sessions)
     assert missing_document[METRICS_FILE_MEMBER] == absent
@@ -324,14 +365,16 @@ def test_check_json_carries_the_same_member_only_for_non_empty_metrics_check(
         UNREADABLE_COUNT_MEMBER: 0, METRICS_FILE_MEMBER: {"state": "read"},
         SKIPPED_LINES_MEMBER: 0, "metrics_check": [],
     }
-    assert empty.stdout == json.dumps(counted_empty, indent=2) + "\n"
+    assert base_command_output(empty) == json.dumps(counted_empty, indent=2) + "\n"
 
 
 def test_json_carries_no_explanation_or_reason_and_the_count_alone(installed, home):
     stored = json.loads(_stored("agents.json"))
 
-    agents = json.loads(_agents(installed, home, DATA_SET, "--prefix", PREFIX, "--json").stdout)
-    check = json.loads(_check(installed, home, DATA_SET, "--json").stdout)
+    agents = json.loads(base_command_output(
+        _agents(installed, home, DATA_SET, "--prefix", PREFIX, "--json")
+    ))
+    check = json.loads(base_command_output(_check(installed, home, DATA_SET, "--json")))
 
     assert list(agents) == [UNREADABLE_COUNT_MEMBER, METRICS_FILE_MEMBER, *stored, COST_NOTE_MEMBER]
     assert list(check) == [
@@ -351,9 +394,9 @@ def test_every_figure_is_unchanged(installed, home):
 
     printed = _agents(installed, home, DATA_SET, "--prefix", PREFIX, "--compare", *COMPARISON)
     document = json.loads(
-        _agents(
+        base_command_output(_agents(
             installed, home, DATA_SET, "--prefix", PREFIX, "--json", "--compare", *COMPARISON
-        ).stdout
+        ))
     )
     stored_document = json.loads(_stored("compare.json"))
 
@@ -376,6 +419,7 @@ def test_a_one_millionth_cost_change_still_fails_the_parity_comparison_naming_th
     printed = printed.replace(
         NO_METRIC_STORED_LINE + "\n", NO_METRIC_STORED_LINE + NO_METRIC_REASON + "\n"
     ).replace(MISMATCH_STORED_LINE + "\n", MISMATCH_STORED_LINE + MISMATCH_REASON + "\n")
+    printed += REFERENCE_COVERAGE_TEXT
     changed = printed.replace("cost_usd=0.950151", "cost_usd=0.950152", 1)
     assert changed != printed
 
@@ -697,7 +741,7 @@ def test_check_prepends_a_coverage_line_stating_the_count(installed, home, tmp_p
     done = _check(installed, home, copy)
 
     assert done.returncode == 0, done.stderr
-    lines = done.stdout.splitlines()
+    lines = base_command_output(done).splitlines()
     assert lines[0] == CHECK_COVERAGE.format(n=1), "CP-297: the coverage line stands first"
     assert lines[1] == CHECK_LOGS_COVERAGE.format(n=1), "CP-356: the logs.jsonl line comes next"
     assert lines[2].startswith("Totals check")
@@ -765,10 +809,14 @@ def test_unreadable_line_changes_no_row_session_line_or_figure(installed, home, 
     check = _check(installed, home, copy)
 
     assert agents.returncode == 0 and check.returncode == 0
-    assert agents.stdout.splitlines()[1:] == clean_agents.stdout.splitlines()[1:]
-    assert check.stdout.splitlines()[1:] == clean_check.stdout.splitlines()
-    clean_json = json.loads(_check(installed, home, DATA_SET, "--json").stdout)
-    copy_json = json.loads(_check(installed, home, copy, "--json").stdout)
+    assert base_command_output(
+        agents
+    ).splitlines()[1:] == base_command_output(clean_agents).splitlines()[1:]
+    assert base_command_output(check).splitlines()[1:] == base_command_output(
+        clean_check
+    ).splitlines()
+    clean_json = json.loads(base_command_output(_check(installed, home, DATA_SET, "--json")))
+    copy_json = json.loads(base_command_output(_check(installed, home, copy, "--json")))
     # CP-330, CP-331: the two differ by the count alone — 0 against 1 — and by nothing else.
     assert (clean_json.pop(UNREADABLE_COUNT_MEMBER), copy_json.pop(UNREADABLE_COUNT_MEMBER)) == (
         0,
@@ -796,7 +844,7 @@ def test_empty_logs_with_malformed_metrics_prints_coverage_and_no_session_block_
 
     done = _check(installed, home, directory)
 
-    assert done.stdout.splitlines() == [
+    assert base_command_output(done).splitlines() == [
         CHECK_COVERAGE.format(n=1),
         "Totals check (claude_code.cost.usage vs summed cost_usd):",
         NO_SESSIONS_LINE,
@@ -807,8 +855,12 @@ def test_agents_json_gains_only_the_marking_and_count_members(installed, home, t
     """CP-330, CP-331: clean and malformed differ by the count, 0 against 1, and by nothing else."""
     copy = _copy_with_unreadable_metrics(tmp_path / "m")
 
-    clean = json.loads(_agents(installed, home, DATA_SET, "--prefix", PREFIX, "--json").stdout)
-    printed = json.loads(_agents(installed, home, copy, "--prefix", PREFIX, "--json").stdout)
+    clean = json.loads(base_command_output(
+        _agents(installed, home, DATA_SET, "--prefix", PREFIX, "--json")
+    ))
+    printed = json.loads(base_command_output(
+        _agents(installed, home, copy, "--prefix", PREFIX, "--json")
+    ))
 
     assert (clean.pop(UNREADABLE_COUNT_MEMBER), printed.pop(UNREADABLE_COUNT_MEMBER)) == (0, 1)
     assert printed == clean
@@ -888,8 +940,8 @@ def test_json_count_with_a_readable_export_with_no_cost_metric(installed, home, 
     check = _check(installed, home, directory, "--json")
 
     assert _count(agents) == 0 and _count(check) == 0
-    assert list(json.loads(agents.stdout))[-1] == COST_NOTE_MEMBER
-    assert list(json.loads(check.stdout))[-1] == COST_NOTE_MEMBER
+    assert list(json.loads(base_command_output(agents)))[-1] == COST_NOTE_MEMBER
+    assert list(json.loads(base_command_output(check)))[-1] == COST_NOTE_MEMBER
 
 
 @pytest.mark.parametrize(
@@ -931,11 +983,11 @@ def test_empty_readable_logs_with_malformed_metrics_reports_the_count(installed,
     check = _check(installed, home, directory, "--json")
     agents = _agents(installed, home, directory, "--json")
 
-    assert json.loads(check.stdout) == {
+    assert json.loads(base_command_output(check)) == {
         UNREADABLE_COUNT_MEMBER: 1, METRICS_FILE_MEMBER: {"state": "read"},
         SKIPPED_LINES_MEMBER: 0, "metrics_check": [],
     }
-    assert _count(agents) == 1 and "state" not in json.loads(agents.stdout)
+    assert _count(agents) == 1 and "state" not in json.loads(base_command_output(agents))
 
 
 @pytest.mark.parametrize(
@@ -952,13 +1004,15 @@ def test_removing_the_count_gives_the_old_json_and_the_text_is_unchanged(
     clean = _agents(installed, home, DATA_SET, "--json", *arguments)
     printed = _agents(installed, home, copy, "--json", *arguments)
 
-    clean_document, document = json.loads(clean.stdout), json.loads(printed.stdout)
+    clean_document, document = json.loads(base_command_output(
+        clean
+    )), json.loads(base_command_output(printed))
     assert (clean_document.pop(UNREADABLE_COUNT_MEMBER), document.pop(UNREADABLE_COUNT_MEMBER)) == (
         0,
         1,
     )
     assert list(document) == list(clean_document) and document == clean_document
-    text = _agents(installed, home, copy, *arguments).stdout
+    text = base_command_output(_agents(installed, home, copy, *arguments))
     assert UNREADABLE_COUNT_MEMBER not in text
 
 
@@ -986,12 +1040,14 @@ def test_empty_directory_prints_first_line_then_guidance_and_no_table(installed,
     done = _agents(installed, home, empty)
 
     assert (done.returncode, done.stderr) == (0, "")
-    assert done.stdout.splitlines() == [_no_stream_line(empty), *_guidance(empty)], (
+    assert base_command_output(done).splitlines() == [_no_stream_line(empty), *_guidance(empty)], (
         "CP-291: the no-stream line, then what to check"
     )
-    assert "ka-telemetry turn-on" in done.stdout and "ka-telemetry receive" in done.stdout
+    assert "ka-telemetry turn-on" in base_command_output(
+        done
+    ) and "ka-telemetry receive" in base_command_output(done)
     for absent in ("agent row(s)", "Total cost_usd:", "estimate"):
-        assert absent not in done.stdout
+        assert absent not in base_command_output(done)
 
 
 def test_absent_directory_leading_tilde_and_absent_default_directory_print_guidance(
@@ -1009,7 +1065,9 @@ def test_absent_directory_leading_tilde_and_absent_default_directory_print_guida
         (default, home / ".ka-telemetry"),
     ):
         assert (done.returncode, done.stderr) == (0, "")
-        assert done.stdout.splitlines() == [_no_stream_line(directory), *_guidance(directory)]
+        assert base_command_output(
+            done
+        ).splitlines() == [_no_stream_line(directory), *_guidance(directory)]
 
 
 def test_guidance_holds_with_any_valid_prefix_where_and_compare(installed, home, tmp_path):
@@ -1022,7 +1080,7 @@ def test_guidance_holds_with_any_valid_prefix_where_and_compare(installed, home,
     )
 
     assert (done.returncode, done.stderr) == (0, "")
-    assert done.stdout.splitlines() == [_no_stream_line(empty), *_guidance(empty)]
+    assert base_command_output(done).splitlines() == [_no_stream_line(empty), *_guidance(empty)]
 
 
 def _nothing_received_document(directory: Path) -> dict:
@@ -1078,10 +1136,12 @@ def test_check_text_nothing_received_prints_the_four_lines(installed, home, tmp_
     from_agents = _agents(installed, home, directory)
 
     assert (from_check.returncode, from_check.stderr) == (0, "")
-    assert from_check.stdout.splitlines() == [_no_stream_line(directory), *_guidance(directory)]
-    assert from_check.stdout == from_agents.stdout
+    assert base_command_output(
+        from_check
+    ).splitlines() == [_no_stream_line(directory), *_guidance(directory)]
+    assert base_command_output(from_check) == base_command_output(from_agents)
     for absent in ("Totals check", "No metrics.jsonl found", "estimate"):
-        assert absent not in from_check.stdout
+        assert absent not in base_command_output(from_check)
 
 
 @pytest.mark.parametrize("variant", VARIANTS)
@@ -1100,11 +1160,15 @@ def test_json_nothing_received_is_one_object_the_same_from_both_commands(
 
     for done in (from_check, from_agents, with_options):
         assert (done.returncode, done.stderr) == (0, "")
-        document = json.loads(done.stdout)
+        document = json.loads(base_command_output(done))
         assert list(document) == ["state", "directory", "message", "checks"]
         assert document == _nothing_received_document(directory)
-    assert from_check.stdout == from_agents.stdout == with_options.stdout
-    assert from_check.stdout == json.dumps(_nothing_received_document(directory), indent=2) + "\n"
+    assert base_command_output(
+        from_check
+    ) == base_command_output(from_agents) == base_command_output(with_options)
+    assert base_command_output(
+        from_check
+    ) == json.dumps(_nothing_received_document(directory), indent=2) + "\n"
 
 
 def test_nothing_received_lines_expand_the_default_directory_and_a_leading_tilde(
@@ -1114,10 +1178,12 @@ def test_nothing_received_lines_expand_the_default_directory_and_a_leading_tilde
     default = run(installed, "check", home=home)
     tilde = run(installed, "check", "--dir", "~/no-such-directory", "--json", home=home)
 
-    assert default.stdout.splitlines() == [
+    assert base_command_output(default).splitlines() == [
         _no_stream_line(home / ".ka-telemetry"), *_guidance(home / ".ka-telemetry")
     ]
-    assert json.loads(tilde.stdout) == _nothing_received_document(home / "no-such-directory")
+    assert json.loads(base_command_output(
+        tilde
+    )) == _nothing_received_document(home / "no-such-directory")
 
 
 @pytest.fixture
@@ -1137,6 +1203,7 @@ def test_unopenable_mode_000_logs_say_it_is_there_and_why_in_all_four_forms(
 ):
     """CP-327, CP-328, CP-336 group B: `agents` and `check`, text and `--json`."""
     statement = _unopenable_statement(refused_logs, "Permission denied")
+    line, coverage = _logs_unread_metrics_absent("Permission denied")
 
     text = [_agents(installed, home, refused_logs), _check(installed, home, refused_logs)]
     as_json = [
@@ -1145,31 +1212,42 @@ def test_unopenable_mode_000_logs_say_it_is_there_and_why_in_all_four_forms(
     ]
 
     for done in text:
-        assert (done.returncode, done.stderr, done.stdout) == (0, "", statement + "\n")
+        assert (done.returncode, done.stderr, base_command_output(done)) == (
+            0, "", statement + "\n" + line + "\n"
+        )
     for done in as_json:
         assert (done.returncode, done.stderr) == (0, "")
-        assert json.loads(done.stdout) == _unopenable_document(refused_logs, "Permission denied")
-        assert list(json.loads(done.stdout)) == ["state", "directory", "message", "reason"]
-    assert as_json[0].stdout == as_json[1].stdout
+        assert json.loads(base_command_output(done)) == {
+            **_unopenable_document(refused_logs, "Permission denied"), "coverage": coverage,
+        }
+        assert list(json.loads(base_command_output(done))) == [
+            "state", "directory", "message", "reason", "coverage",
+        ]
+    assert base_command_output(as_json[0]) == base_command_output(as_json[1])
     for done in (*text, *as_json):
         for absent in ("no logs.jsonl there", "Traceback", "holds no requests"):
-            assert absent not in done.stdout + done.stderr
+            assert absent not in base_command_output(done) + done.stderr
 
 
 def test_unopenable_logs_jsonl_directory_says_it_is_there_and_why(installed, home, tmp_path):
     """CP-327, CP-328: a directory named `logs.jsonl` — held at any user, root included."""
     directory = tmp_path / "d"
     (directory / "logs.jsonl").mkdir(parents=True)
+    line, coverage = _logs_unread_metrics_absent("Is a directory")
 
     for done in (_agents(installed, home, directory), _check(installed, home, directory)):
         assert (done.returncode, done.stderr) == (0, "")
-        assert done.stdout == _unopenable_statement(directory, "Is a directory") + "\n"
+        assert base_command_output(
+            done
+        ) == _unopenable_statement(directory, "Is a directory") + "\n" + line + "\n"
     for done in (
         _agents(installed, home, directory, "--json"),
         _check(installed, home, directory, "--json"),
     ):
         assert (done.returncode, done.stderr) == (0, "")
-        assert json.loads(done.stdout) == _unopenable_document(directory, "Is a directory")
+        assert json.loads(base_command_output(done)) == {
+            **_unopenable_document(directory, "Is a directory"), "coverage": coverage,
+        }
 
 
 def _undetermined_logs_statement(directory: Path, reason: str) -> str:
@@ -1190,24 +1268,30 @@ def _undetermined_logs_document(directory: Path, reason: str) -> dict:
     }
 
 
-def _assert_undetermined_logs_in_all_four_forms(installed, home, directory: Path) -> None:
+def _assert_undetermined_logs_in_all_four_forms(
+    installed, home, directory: Path, line: str, coverage: dict
+) -> None:
     statement = _undetermined_logs_statement(directory, "Permission denied")
     for done in (_agents(installed, home, directory), _check(installed, home, directory)):
-        assert (done.returncode, done.stderr, done.stdout) == (0, "", statement + "\n")
+        assert (done.returncode, done.stderr, base_command_output(done)) == (
+            0, "", statement + "\n" + line + "\n"
+        )
     for done in (
         _agents(installed, home, directory, "--json"),
         _check(installed, home, directory, "--json"),
     ):
         assert (done.returncode, done.stderr) == (0, "")
-        document = json.loads(done.stdout)
-        assert list(document) == ["state", "directory", "message", "reason"]
-        assert document == _undetermined_logs_document(directory, "Permission denied")
+        document = json.loads(base_command_output(done))
+        assert list(document) == ["state", "directory", "message", "reason", "coverage"]
+        assert document == {
+            **_undetermined_logs_document(directory, "Permission denied"), "coverage": coverage,
+        }
     for done in (
         _agents(installed, home, directory), _check(installed, home, directory),
         _agents(installed, home, directory, "--json"), _check(installed, home, directory, "--json"),
     ):
         for absent in ("No stream at", "no logs.jsonl there", "Traceback"):
-            assert absent not in done.stdout + done.stderr
+            assert absent not in base_command_output(done) + done.stderr
 
 
 def test_cp354_cp355_mode_000_directory_is_named_in_all_four_forms(
@@ -1218,7 +1302,7 @@ def test_cp354_cp355_mode_000_directory_is_named_in_all_four_forms(
     directory = _stream(tmp_path / "sealed", ["{}"])
     seal(directory)
 
-    _assert_undetermined_logs_in_all_four_forms(installed, home, directory)
+    _assert_undetermined_logs_in_all_four_forms(installed, home, directory, *_both_unread())
 
 
 def test_cp354_logs_link_into_mode_000_directory_is_named_in_all_four_forms(
@@ -1232,10 +1316,12 @@ def test_cp354_logs_link_into_mode_000_directory_is_named_in_all_four_forms(
     stream.mkdir()
     (stream / "logs.jsonl").symlink_to(inner / "logs.jsonl")
 
-    _assert_undetermined_logs_in_all_four_forms(installed, home, stream)
+    _assert_undetermined_logs_in_all_four_forms(
+        installed, home, stream, *_logs_unread_metrics_absent("Permission denied", "uninspectable")
+    )
     done = _check(installed, home, stream)
     for claim in ("There is a logs.jsonl", "could not be opened"):
-        assert claim not in done.stdout
+        assert claim not in base_command_output(done)
 
 
 def test_json_outcomes_are_told_apart_by_the_state_member(installed, home, tmp_path):
@@ -1260,13 +1346,15 @@ def test_check_and_json_missing_stream_outputs_say_nothing_received(installed, h
 
     from_check = _check(installed, home, empty)
     assert (from_check.returncode, from_check.stderr) == (0, "")
-    assert from_check.stdout.splitlines() == [_no_stream_line(empty), *_guidance(empty)]
+    assert base_command_output(
+        from_check
+    ).splitlines() == [_no_stream_line(empty), *_guidance(empty)]
     for done in (
         _agents(installed, home, empty, "--json"),
         _check(installed, home, empty, "--json"),
     ):
         assert (done.returncode, done.stderr) == (0, "")
-        assert json.loads(done.stdout)["directory"] == str(empty)
+        assert json.loads(base_command_output(done))["directory"] == str(empty)
 
 
 def test_invalid_option_failures_are_unchanged(installed, home, tmp_path):
@@ -1361,14 +1449,14 @@ def test_installed_commands_give_an_empty_list_where_no_session_is_checked(
 ):
     directory = _stream(tmp_path / "stream", [], [_cost_export_line("ghost", 5.0)])
 
-    text = _check(installed, home, directory).stdout.splitlines()
+    text = base_command_output(_check(installed, home, directory)).splitlines()
     assert text == [
         "Totals check (claude_code.cost.usage vs summed cost_usd):",
         NO_SESSIONS_LINE,
     ]
     for done in (_check(installed, home, directory, "--json"),
                  _agents(installed, home, directory, "--json")):
-        assert json.loads(done.stdout)["metrics_check"] == []
+        assert json.loads(base_command_output(done))["metrics_check"] == []
     # A session only the metrics know is not named.
     assert "ghost" not in "".join(text)
 
@@ -1420,10 +1508,16 @@ def _stored_printed(command: str) -> str:
         text = text.replace(stored_line + "\n", stored_line + reason + "\n")
     if command == "check":
         counted = CHECK_LOGS_COVERAGE.format(n=1) + "\n"
-        return counted + current_heading_in(_totals_block(text)) + COST_MARKING + "\n"
+        return (
+            counted + current_heading_in(_totals_block(text))
+            + COST_MARKING + "\n" + REFERENCE_COVERAGE_TEXT
+        )
     lines = current_heading_in(text).splitlines(keepends=True)
     total = next(i for i, line in enumerate(lines) if line.startswith("Total cost_usd: "))
-    return "".join([*lines[: total + 1], COST_MARKING + "\n", *lines[total + 1 :]])
+    return (
+        "".join([*lines[: total + 1], COST_MARKING + "\n", *lines[total + 1 :]])
+        + REFERENCE_COVERAGE_TEXT
+    )
 
 
 @pytest.mark.parametrize("command", ["agents", "check"])
@@ -1517,20 +1611,44 @@ def test_cp351_installed_mode_000_metrics_is_named_by_both_commands_in_both_form
 
     check = _check(installed, home, directory)
     agents = _agents(installed, home, directory)
-    check_json = json.loads(_check(installed, home, directory, "--json").stdout)
-    agents_json = json.loads(_agents(installed, home, directory, "--json").stdout)
+    check_json = json.loads(base_command_output(_check(installed, home, directory, "--json")))
+    agents_json = json.loads(base_command_output(_agents(installed, home, directory, "--json")))
 
-    assert check.stdout == CHECK_LOGS_COVERAGE.format(n=1) + "\n" + statement + "\n"
-    assert statement in agents.stdout.splitlines() and COST_MARKING in agents.stdout
+    coverage_line = (
+        "Coverage: 1 of 2 files read. Not read: metrics.jsonl (Permission denied). "
+        "Unreadable lines in logs.jsonl: 1."
+    )
+    assert base_command_output(
+        check
+    ) == CHECK_LOGS_COVERAGE.format(n=1) + "\n" + statement + "\n" + (
+        coverage_line + "\n"
+    )
+    assert statement in base_command_output(
+        agents
+    ).splitlines() and COST_MARKING in base_command_output(
+        agents
+    )
+    assert base_command_output(agents).splitlines()[-1] == coverage_line
     for done in (check, agents):
         assert done.returncode == 0 and done.stderr == ""
-        assert "Traceback" not in done.stdout and NO_METRICS_LINE not in done.stdout
+        assert "Traceback" not in base_command_output(
+            done
+        ) and NO_METRICS_LINE not in base_command_output(done)
     for document in (check_json, agents_json):
         assert document[METRICS_FILE_MEMBER] == {
             "state": "unopenable", "reason": "Permission denied", "message": statement,
         }
         assert "metrics_check" not in document and document[UNREADABLE_COUNT_MEMBER] == 0
-    assert list(check_json) == [UNREADABLE_COUNT_MEMBER, METRICS_FILE_MEMBER, SKIPPED_LINES_MEMBER]
+        assert document["coverage"] == {
+            "files_read": 1,
+            "files_not_read": [
+                {"file": "metrics.jsonl", "state": "unopenable", "reason": "Permission denied"}
+            ],
+            "unreadable_records": 1,
+        }
+    assert list(check_json) == [
+        UNREADABLE_COUNT_MEMBER, METRICS_FILE_MEMBER, SKIPPED_LINES_MEMBER, "coverage",
+    ]
 
 
 def test_cp351_installed_metrics_that_is_a_directory_says_so_and_runs_as_root(
@@ -1578,7 +1696,7 @@ def test_cp358_installed_absent_metrics_names_the_absence_then_the_eight_session
 
     for command in (_check, _agents):
         done = command(installed, home, directory)
-        lines = done.stdout.splitlines()
+        lines = base_command_output(done).splitlines()
         at = lines.index(_absent_line(directory))
         assert lines[at + 1] == CHECK_HEADING
         sessions = lines[at + 2 : at + 10]
@@ -1586,10 +1704,12 @@ def test_cp358_installed_absent_metrics_names_the_absence_then_the_eight_session
         assert any(
             NO_METRIC_SESSION in line and "log_cost_usd=0.050333" in line for line in sessions
         )
-        assert "MISMATCH" not in done.stdout and NO_METRICS_LINE not in done.stdout
-    check = _check(installed, home, directory).stdout.splitlines()
+        assert "MISMATCH" not in base_command_output(
+            done
+        ) and NO_METRICS_LINE not in base_command_output(done)
+    check = base_command_output(_check(installed, home, directory)).splitlines()
     assert check[-1] == COST_MARKING
-    document = json.loads(_check(installed, home, directory, "--json").stdout)
+    document = json.loads(base_command_output(_check(installed, home, directory, "--json")))
     assert len(document["metrics_check"]) == 8
     assert document[METRICS_FILE_MEMBER] == {"state": "nothing_received"}
 
@@ -1624,9 +1744,9 @@ def test_json_forms_hold_no_cross_and_keep_their_members_over_r_and_m(installed,
     JSON documents say nothing of the old name and `check`'s five members stay in order."""
     for label, directory in _the_two_data_sets(tmp_path).items():
         for command in (_check, _agents):
-            printed = command(installed, home, directory, "--json").stdout
+            printed = base_command_output(command(installed, home, directory, "--json"))
             assert "cross" not in printed.lower(), label
-        document = json.loads(_check(installed, home, directory, "--json").stdout)
+        document = json.loads(base_command_output(_check(installed, home, directory, "--json")))
         assert list(document) == [
             UNREADABLE_COUNT_MEMBER,
             METRICS_FILE_MEMBER,
@@ -1663,6 +1783,18 @@ def _cp390_directory(tmp_path: Path, label: str) -> Path:
     return directory
 
 
+def _without_coverage(stdout: str, form: str) -> str:
+    """`stdout` without the coverage statement, which must be the last thing in it."""
+    if form == "json":
+        document = json.loads(stdout)
+        assert list(document)[-1] == "coverage"
+        del document["coverage"]
+        return json.dumps(document, indent=2) + "\n"
+    *kept, last = stdout.splitlines(keepends=True)
+    assert last.startswith("Coverage: ")
+    return "".join(kept)
+
+
 @pytest.mark.parametrize(("label", "command", "form"), sorted(CP390_BASELINE_DIGESTS))
 def test_all_cp390_runs_equal_baseline_with_only_the_wording_departure(
     installed, home, tmp_path, label, command, form
@@ -1673,7 +1805,12 @@ def test_all_cp390_runs_equal_baseline_with_only_the_wording_departure(
     done = reader(installed, home, directory, *(["--json"] if form == "json" else []))
 
     assert (done.returncode, done.stderr) == (0, "")
-    printed = done.stdout.replace(str(directory), "<DIR>")
+    stdout = base_command_output(done)
+    if label == "U":
+        # `<U>` holds an unreadable `metrics.jsonl`, so each run now adds the coverage statement
+        # to what eaf839c printed: the last line in text, the last member in `--json`.
+        stdout = _without_coverage(stdout, form)
+    printed = stdout.replace(str(directory), "<DIR>")
     assert hashlib.sha256(printed.encode()).hexdigest() == CP390_BASELINE_DIGESTS[
         label, command, form
     ], (
