@@ -22,6 +22,13 @@ from e2e.support import base_readme
 README = Path(__file__).resolve().parent.parent / "README.md"
 HEADING = "## Check a release"
 COMMAND = "python3 tools/release_check.py"
+WHY_NOT_BARS_4_AND_6 = (
+    "Success metrics 4 and 6 are not among them. Metric 4 asks that someone with no tie to "
+    "the project gets from installing ka-telemetry to a first per-agent report using only "
+    "this README, and it has to be met once, before 1.0.0, not at every release. Metric 6 "
+    "asks that kensaiapp runs on ka-telemetry, and that is ka-telemetry's finish line, not a "
+    "check made on a release."
+)
 SECTION = """## Check a release
 
 Every release of ka-telemetry has to meet six bars, numbered 1, 2, 3, 5, 7 and 8 among its success metrics. The release check measures all six of them. It measures bars 1, 2 and 3 on the reference set, the recorded telemetry and transcripts this repository keeps in `tests/parity` and `tests/stream_parity` with the figures expected from them. It measures bar 5 by building ka-telemetry from your copy and then running this README's own pipx install command, the first command in the Install section above, as written, on a Python that refuses pip installs as externally managed. What it built is the only package that command can install. It measures bar 7 by running every `ka-telemetry` command, refusing any attempt a command makes to reach beyond this machine, and by checking that the receiver, started with no `--host`, listens only on this machine. It does not watch the programs a command starts, such as the Git that `turn-on` runs. It measures bar 8 on the examples in this README and the how-to. Run it from the top directory of a copy of this repository, the directory that holds the README:
@@ -41,7 +48,7 @@ The check fetches packages over the network with pip in these three steps and in
 The install it measures fetches no package: it installs only what it built.
 
 It prints one line for each bar it checks: the bar's number, what the bar asks, and then `holds` or `fails`. A bar it could not measure ends `fails` too. For each line that ends `fails`, it writes lines to standard error that begin with the same number and say what did not hold, or what it could not read or run. It exits with status 0 when every line ends `holds`, and with status 1 when any line ends `fails`.
-"""
+""".replace("success metrics. ", f"success metrics. {WHY_NOT_BARS_4_AND_6} ", 1)
 EXAMPLES_TESTS = ("tests/test_documentation_examples.py", "tests/e2e/test_documented_examples.py")
 
 
@@ -85,6 +92,8 @@ def section_problems(section: str) -> set[str]:
         (i for i, text in enumerate(paragraphs) if text.startswith("The check fetches")), -1
     )
     held = {
+        "why-not-bars-4-and-6": WHY_NOT_BARS_4_AND_6 in section,
+        "no-requirements-document": not re.search(r"(?i)\b(PRD|requirements)\b|docs/", section),
         "bar-5-runs-the-readmes-install-with-pipx": BAR_5 in section,
         "no-virtual-environment": "virtual environment" not in section,
         "pipx-source": PIPX_SOURCES in section,
@@ -176,6 +185,21 @@ def test_readme_shows_no_output_block_for_the_command():
 
 def assert_flagged(claim: str, variant: str) -> None:
     assert claim in section_problems(variant), claim
+
+
+def test_section_says_why_bars_4_and_6_are_not_checked():
+    claim = "why-not-bars-4-and-6"
+    assert claim not in section_problems(release_section())
+    assert_flagged(claim, varied(WHY_NOT_BARS_4_AND_6 + " ", ""))
+    for sentence in WHY_NOT_BARS_4_AND_6.split(". "):
+        assert_flagged(claim, varied(sentence, ""))
+
+
+def test_section_names_no_requirements_document():
+    claim = "no-requirements-document"
+    assert claim not in section_problems(release_section())
+    for forbidden in ("PRD", "docs/metrics.md", "requirements", "prd", "REQUIREMENTS"):
+        assert_flagged(claim, varied(WHY_NOT_BARS_4_AND_6, f"{WHY_NOT_BARS_4_AND_6} {forbidden}"))
 
 
 def test_section_says_bar_5_runs_the_readmes_install_with_pipx_on_a_refusing_python():
@@ -276,7 +300,8 @@ def test_protected_text_of_the_section_matches_f2b7a6e():
     after_opening = first.index("The release check measures all six")
     assert current[1].startswith(
         "Every release of ka-telemetry has to meet six bars, numbered 1, 2, 3, 5, 7 and 8 among "
-        "its success metrics. " + first[after_opening : first.index("It measures bar 5")]
+        "its success metrics. " + WHY_NOT_BARS_4_AND_6 + " "
+        + first[after_opening : first.index("It measures bar 5")]
     )
     assert current[1].endswith(first[first.index(" It measures bar 7") :])
     kept = second[: second.index(" To check the install and the examples")]

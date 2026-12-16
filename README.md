@@ -154,13 +154,20 @@ So the account, organisation, installation and session identifiers Claude Code s
 
 ka-telemetry is built to read Claude Code. Other providers are not fully supported:
 
-- Codex: Run `ka-telemetry context TRANSCRIPT --format codex`, replacing `TRANSCRIPT` with the path to your Codex transcript. Add `--json` for JSON instead of text. The command reports the latest measured request input and states whether the transcript was read, how many records were read and how many lines were unreadable. The latest measured request input is the input count of the latest accepted usage record, exactly as Codex wrote it. Nothing is added to it: not cached input, not output, and not the input of an earlier record. It is not a running total, and a later record can give a smaller number than an earlier one. When the latest accepted usage record carries no usable input count, the measurement is unavailable, even if an earlier record carried one. It is also unavailable when no usage was accepted or the transcript could not be read; the report explains why. A recorded input of zero is zero. An unreadable line, such as a half-written last line, leaves the latest accepted usage record in place. This measures a request Codex already recorded; it does not give a live token count or a context-window percentage. Omitting `--format` selects Claude Code; the command does not detect the format from the path or contents. The library also reads Codex usage from transcript lines supplied by the caller, preserving accepted usage records in order, including repeats, and leaving out Codex's running totals. A missing count stays unknown, and each unreadable line is counted.
+- Codex: Run `ka-telemetry context TRANSCRIPT --format codex`, replacing `TRANSCRIPT` with the path to your Codex transcript. Add `--json` for JSON instead of text.
+  - The command reports the latest measured request input. It also states whether the transcript was read, how many records were read and how many lines were unreadable.
+  - The latest measured request input is the input count of the latest accepted usage record, exactly as Codex wrote it. Nothing is added to it: not cached input, not output, and not the input of an earlier record. It is not a running total, and a later record can give a smaller number than an earlier one.
+  - When the latest accepted usage record carries no usable input count, the measurement is unavailable, even if an earlier record carried one. It is also unavailable when no usage was accepted or the transcript could not be read. The report explains why.
+  - A recorded input of zero is zero. An unreadable line, such as a half-written last line, leaves the latest accepted usage record in place.
+  - This measures a request Codex already recorded. It does not give a live token count or a context-window percentage.
+  - Omitting `--format` selects Claude Code. The command does not detect the format from the path or contents.
+  - The library also reads Codex usage from transcript lines supplied by the caller. It keeps accepted usage records in order, including repeats, and leaves out Codex's running totals. A missing count stays unknown, and each unreadable line is counted.
 - Gemini: ka-telemetry has no reader for it, so it reports nothing Gemini uses.
 - Claude Code on a non-Anthropic endpoint, such as a local model: the cost ka-telemetry shows for it is Claude Code's guess.
 
 ## Check a release
 
-Every release of ka-telemetry has to meet six bars, numbered 1, 2, 3, 5, 7 and 8 among its success metrics. The release check measures all six of them. It measures bars 1, 2 and 3 on the reference set, the recorded telemetry and transcripts this repository keeps in `tests/parity` and `tests/stream_parity` with the figures expected from them. It measures bar 5 by building ka-telemetry from your copy and then running this README's own pipx install command, the first command in the Install section above, as written, on a Python that refuses pip installs as externally managed. What it built is the only package that command can install. It measures bar 7 by running every `ka-telemetry` command, refusing any attempt a command makes to reach beyond this machine, and by checking that the receiver, started with no `--host`, listens only on this machine. It does not watch the programs a command starts, such as the Git that `turn-on` runs. It measures bar 8 on the examples in this README and the how-to. Run it from the top directory of a copy of this repository, the directory that holds the README:
+Every release of ka-telemetry has to meet six bars, numbered 1, 2, 3, 5, 7 and 8 among its success metrics. Success metrics 4 and 6 are not among them. Metric 4 asks that someone with no tie to the project gets from installing ka-telemetry to a first per-agent report using only this README, and it has to be met once, before 1.0.0, not at every release. Metric 6 asks that kensaiapp runs on ka-telemetry, and that is ka-telemetry's finish line, not a check made on a release. The release check measures all six of them. It measures bars 1, 2 and 3 on the reference set, the recorded telemetry and transcripts this repository keeps in `tests/parity` and `tests/stream_parity` with the figures expected from them. It measures bar 5 by building ka-telemetry from your copy and then running this README's own pipx install command, the first command in the Install section above, as written, on a Python that refuses pip installs as externally managed. What it built is the only package that command can install. It measures bar 7 by running every `ka-telemetry` command, refusing any attempt a command makes to reach beyond this machine, and by checking that the receiver, started with no `--host`, listens only on this machine. It does not watch the programs a command starts, such as the Git that `turn-on` runs. It measures bar 8 on the examples in this README and the how-to. Run it from the top directory of a copy of this repository, the directory that holds the README:
 
 ```sh
 python3 tools/release_check.py
@@ -202,8 +209,20 @@ The per-agent report and the totals check read the receiver's files a line at a 
 
 The per-run and per-step reports read the receiver's files a line at a time to point each session at its cost, so the memory they take stays bounded however large those files grow.
 
-On the cost pointer in the per-run and per-step reports, this sentence makes no claim about a session any of whose costs is a value that is not a number, such as `NaN`, and promises neither that such a session's pointer is there nor that it is gone; for all other sessions, those reports keep a session's pointer where the per-agent report for that session shows its cost and give it none where that report leaves it out, and the promise that a session you did not ask about takes no other session's pointer away holds only where the per-agent report keeps the two apart.
+The cost pointer in the per-run and per-step reports works like this for a session none of whose costs is a value that is not a number, such as `NaN`:
+
+- Those reports keep the session's pointer where the per-agent report for that session shows its cost, and give it none where that report leaves the session out.
+- A session you did not ask about takes no other session's pointer away, but only where the per-agent report keeps the two apart.
+
+For a session any of whose costs is a value that is not a number, nothing is promised about its pointer: not that it is there, and not that it is gone.
 
 Every report states what it read and what it could not read and why.
 
-ka-telemetry does not show the status of its tests on `main` in this README, copy a slice of your files with their identifiers replaced for a bug report, name that copying in this README's warning about sharing the files, end each release's notes with what the release does not do yet, as that list stands at the release's commit, name why the how-to's measuring script stopped with a next step that fits the cause, or give a written protocol for recording a stranger's first try of this README yet.
+ka-telemetry does not yet do these things:
+
+- Show the status of its tests on `main` in this README.
+- Copy a slice of your files with their identifiers replaced, for a bug report.
+- Name that copying in this README's warning about sharing the files.
+- End each release's notes with what the release does not do yet, as that list stands at the release's commit.
+- Name why the how-to's measuring script stopped, with a next step that fits the cause.
+- Give a written protocol for recording a stranger's first try of this README.

@@ -4,6 +4,12 @@ Each entry records a change to what a user of a fresh clone installs, runs, type
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-16
+
+### Changed
+
+- **ka-telemetry** — The README's Check a release section now says why success metrics 4 and 6 are not among a release's bars: getting a stranger to a first per-agent report from the README is met once, before 1.0.0, and kensaiapp running on ka-telemetry is the finish line, not a release check. The Codex item under Other providers is split into the command and short points, and the Status section's cost-pointer passage and its list of what ka-telemetry does not do yet are written as short sentences and lists. They claim what they claimed before.
+
 ## [0.4.0] - 2026-12-16
 
 ### Added
