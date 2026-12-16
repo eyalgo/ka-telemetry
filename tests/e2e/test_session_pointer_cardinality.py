@@ -7,7 +7,10 @@ lookup validates every row of the sessions it is asked about, and it must do tha
 fixed working set, whatever the number of rows or models.
 
 Each case runs the lookup in a child process of its own, over a file a small fresh driver writes in
-batches, and holds the larger peak resident size to 1.5 times the smaller. The child exits 0 only
+batches, at 30,000 and 120,000 records, four times apart. Both counts sit past the lookup's fixed
+working-set ceiling, so filling that working set cannot be mistaken for growth with the input.
+The larger peak resident size is held to 1.25 times the smaller. A stand-in lookup keeps every
+record it reads and must exceed the same bound, proving it still rejects growth. The child exits 0 only
 when every asked session matched, so a lookup that answered "no match" for a failure cannot pass as
 a small one. The driver loads the measuring script's process port, so the figure is read the way the
 script reads it: from a small process, because a child forked from a large one starts from that
@@ -27,9 +30,13 @@ PRODUCT_ROOT = Path(__file__).resolve().parent.parent.parent
 SCRIPT = PRODUCT_ROOT / "tools" / "measure_stream_cost.py"
 
 SESSIONS = ("s0", "s1", "s2", "s3")
-SMALL_COUNT = 2_000
-LARGE_COUNT = 60_000
-ALLOWED_GROWTH = 1.5
+SMALL_COUNT = 30_000
+LARGE_COUNT = 120_000
+ALLOWED_GROWTH = 1.25
+
+
+def growth_is_bounded(small: int, large: int) -> bool:
+    return large <= ALLOWED_GROWTH * small
 
 MATCHED = 0
 NO_MATCH = 3
@@ -43,6 +50,10 @@ from pathlib import Path
 from ka_telemetry import stream_usage, transcript_notes
 
 entry, directory, *sessions = sys.argv[1:]
+if entry == "retaining":
+    with (Path(directory) / "logs.jsonl").open("rb") as handle:
+        retained = list(handle)
+    sys.exit(0)
 reader = stream_usage.Reader(files=stream_usage.Files(), directory=Path(directory))
 try:
     if entry == "notes":
@@ -239,7 +250,7 @@ def assert_growth_is_bounded(runs: dict[str, dict], shape: str) -> None:
     for run in (small, large):
         assert run["status"] == MATCHED and run["peak"] > 0, run
         assert run["output"].startswith(f"matched {len(SESSIONS)}"), run
-    assert large["peak"] <= ALLOWED_GROWTH * small["peak"], (
+    assert growth_is_bounded(small["peak"], large["peak"]), (
         f"peak {large['peak']} bytes at {LARGE_COUNT} {shape} against {small['peak']} at "
         f"{SMALL_COUNT}, {large['peak'] / small['peak']:.2f} times, over the "
         f"{ALLOWED_GROWTH} allowed"
@@ -308,7 +319,7 @@ def test_the_bad_forms_keep_the_memory_bar(facade_runs, shape):
         assert run["status"] == NO_MATCH and run["peak"] > 0, run
         assert run["output"].startswith(f"unmatched {len(SESSIONS) - 1}"), run
     small, large = facade_runs[f"{shape}:{SMALL_COUNT}"], facade_runs[f"{shape}:{LARGE_COUNT}"]
-    assert large["peak"] <= ALLOWED_GROWTH * small["peak"], (
+    assert growth_is_bounded(small["peak"], large["peak"]), (
         f"peak {large['peak']} bytes at {LARGE_COUNT} {shape} against {small['peak']} at "
         f"{SMALL_COUNT}, {large['peak'] / small['peak']:.2f} times, over the "
         f"{ALLOWED_GROWTH} allowed"
@@ -364,3 +375,12 @@ def test_resident_memory_is_bounded_with_a_late_unasked_bad_row(shared_runs):
     # Clean shared rows, then a late unasked row that makes `agents` leave the whole group out: the
     # four record-named sessions keep their place at both sizes, within the same growth bound.
     assert_growth_is_bounded(shared_runs, "shared-late-bad")
+
+
+def test_a_lookup_that_keeps_every_record_fails_the_count_bound():
+    runs = measure("retaining", f"rows:{SMALL_COUNT}", f"rows:{LARGE_COUNT}")
+    small, large = runs[f"rows:{SMALL_COUNT}"], runs[f"rows:{LARGE_COUNT}"]
+    for run in (small, large):
+        assert run["status"] == 0, run
+        assert run["peak"] > 0, run
+    assert not growth_is_bounded(small["peak"], large["peak"]), (small, large)
