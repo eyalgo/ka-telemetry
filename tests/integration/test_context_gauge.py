@@ -115,10 +115,10 @@ def test_records_without_an_id_each_count(tmp_path):
     assert context_gauge.current_context(transcript, run_usage.Files()) == 30
 
 
-def test_all_three_classes_absent_gives_zero_when_usage_is_present(tmp_path):
+def test_scalar_output_only_is_unavailable(tmp_path):
     record = {"type": "assistant", "message": {"id": "m1", "usage": {"output_tokens": 5}}}
     transcript = _write(tmp_path / "t.jsonl", [record])
-    assert context_gauge.current_context(transcript, run_usage.Files()) == 0
+    assert context_gauge.current_context(transcript, run_usage.Files()) is None
 
 
 def test_output_tokens_are_never_part_of_the_size(tmp_path):
@@ -144,7 +144,7 @@ def test_repeated_non_adjacent_response_id_is_one_response(tmp_path):
 
 # ── `read_context` — the size and what could not be read, from one read of the transcript ──
 
-PARITY = Path(__file__).resolve().parent / "parity"
+PARITY = PRODUCT_ROOT / "tests" / "parity"
 REFERENCE_TRANSCRIPT = (
     PARITY
     / "projects"
@@ -291,9 +291,9 @@ def test_size_reader_receives_the_buffered_snapshot_and_its_result_is_the_size()
     assert len(received) == 1
 
 
-def test_size_reader_is_required_and_has_no_default():
-    with pytest.raises(TypeError):
-        context_gauge.read_context(Path("/t.jsonl"), run_usage.Files())  # type: ignore[call-arg]
+def test_size_reader_is_optional_and_defaults_to_claude(tmp_path):
+    path = _write(tmp_path / "t.jsonl", [_response("m1", input_tokens=42)])
+    assert context_gauge.read_context(path, run_usage.Files()).context_size == 42
 
 
 RICH_SCALAR_CASES = {

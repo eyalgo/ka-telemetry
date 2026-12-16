@@ -78,8 +78,10 @@ def test_help_names_runs_steps_and_context(capsys):
         assert words in text
     # The promise is the last thing on the screen, in the instance's fixed words.
     assert text.endswith(
-        "This tool sends no telemetry and makes no network call except the ones the job you "
-        "asked for requires."
+        (
+            "This tool sends no telemetry and makes no network call except the ones the "
+            "job you asked for requires."
+        )
     )
 
 
@@ -189,7 +191,10 @@ def test_context_table_and_unknown_line(tmp_path, capsys):
 
     assert cli.main(["context", "absent.jsonl"]) == 0
     assert capsys.readouterr().out == _report(
-        "Context size: unknown — no assistant usage read from absent.jsonl",
+        (
+            "Context size: unavailable — nothing was there when ka-telemetry went to read "
+            "absent.jsonl. Run this command again with the path to a transcript file."
+        ),
         FIGURES.format(files=0, records=0, lines=0),
         NOT_READ_NOTHING_THERE.format(file="absent.jsonl"),
         PARTIAL,
@@ -216,6 +221,7 @@ def test_context_json_echoes_the_path_as_given_and_uses_null_for_unknown(tmp_pat
             "transcript": "./sub/../absent.jsonl",
             "context_size": None,
             "unreadable_lines": 0,
+            "unavailable_reason": "file_missing",
             "coverage": _coverage_object(
                 files_not_read=[{"file": "./sub/../absent.jsonl", "reason": NOTHING_THERE_REASON}]
             ),
@@ -302,17 +308,24 @@ def test_cli_adds_no_second_counting_or_grouping_path():
 # The words are `change_text.md`'s of `2026-11-02_context-states-its-coverage`, whole strings.
 FIGURES = "Transcripts read: {files}. Records read: {records}. Unreadable lines: {lines}."
 READ_LINE = "ka-telemetry read {file} to its end, so no file was left unread."
-NOT_READ_FAILED = "Not read: {file} — ka-telemetry could not read it: {reason}."
+NOT_READ_FAILED = (
+    "Not read: {file} — ka-telemetry could not read it: {reason}. Check that this path "
+    "names a readable transcript file, then run this command again."
+)
 NOTHING_THERE_REASON = "nothing was there when ka-telemetry went to read it"
 NOT_READ_NOTHING_THERE = (
-    "Not read: {file} — nothing was there when ka-telemetry went to read it. "
-    "Run this command again with the path to a transcript file."
+    (
+        "Not read: {file} — nothing was there when ka-telemetry went to read it. Run this "
+        "command again with the path to a transcript file."
+    )
 )
 COMPLETE = "Everything the figures above come from was read, with no line unreadable."
 PARTIAL = "The figures above leave out what this report could not read."
 NOT_OPENED = (
-    "Context size: unknown — the transcript {file} could not be opened. "
-    "Run this command again once it can be read."
+    (
+        "Context size: unavailable — ka-telemetry could not read {file}. Check that this "
+        "path names a readable transcript file, then run this command again."
+    )
 )
 
 
@@ -368,7 +381,7 @@ def test_context_text_and_json_with_zero_one_and_many_unreadable_lines(tmp_path,
     status, out, err = _context_run([str(unknown)], capsys)
     assert (status, err) == (0, "")
     assert out == _report(
-        f"Context size: unknown — no assistant usage read from {unknown}{clause}",
+        NO_USAGE_MESSAGE.format(path=unknown),
         FIGURES.format(files=1, records=0, lines=count),
         READ_LINE.format(file=unknown),
         verdict,
@@ -378,7 +391,8 @@ def test_context_text_and_json_with_zero_one_and_many_unreadable_lines(tmp_path,
         status, out, err = _context_run([str(transcript), "--json"], capsys)
         payload = json.loads(out)
         assert (status, err) == (0, "")
-        assert list(payload) == ["transcript", "context_size", "unreadable_lines", "coverage"]
+        assert list(payload) == ["transcript", "context_size", "unreadable_lines",
+                                 *(["unavailable_reason"] if size is None else []), "coverage"]
         assert (payload["context_size"], payload["unreadable_lines"]) == (size, count)
         assert payload["coverage"] == _coverage_object(
             files_read=1, records_read=records, unreadable_lines=count
@@ -410,12 +424,14 @@ def test_context_directory_has_its_own_text_and_count_one(tmp_path, capsys):
         "context_size": None,
         "unreadable_lines": 0,
         "unreadable_transcripts": 1,
+        "unavailable_reason": "file_unreadable",
         "coverage": _coverage_object(
             files_not_read=[{"file": str(directory), "reason": "Is a directory"}]
         ),
     }
     assert list(json.loads(out)) == [
-        "transcript", "context_size", "unreadable_lines", "unreadable_transcripts", "coverage",
+        "transcript", "context_size", "unreadable_lines", "unreadable_transcripts",
+        "unavailable_reason", "coverage",
     ]
 
 
@@ -434,7 +450,7 @@ def test_context_echoes_a_non_normalized_path_as_given_in_the_new_cases(tmp_path
     status, out, err = _context_run([given_bad], capsys)
     assert (status, err) == (0, "")
     assert out == _report(
-        f"Context size: unknown — no assistant usage read from {given_bad}{LINES_SKIPPED_ONE}",
+        NO_USAGE_MESSAGE.format(path=given_bad),
         FIGURES.format(files=1, records=0, lines=1),
         READ_LINE.format(file=given_bad),
         PARTIAL,
@@ -466,7 +482,7 @@ def test_context_absent_and_not_a_directory_keep_the_old_text(tmp_path, capsys):
         status, out, err = _context_run([given], capsys)
         assert (status, err) == (0, "")
         assert out == _report(
-            f"Context size: unknown — no assistant usage read from {given}",
+            MISSING_MESSAGE.format(path=given),
             FIGURES.format(files=0, records=0, lines=0),
             NOT_READ_NOTHING_THERE.format(file=given),
             PARTIAL,
@@ -478,6 +494,7 @@ def test_context_absent_and_not_a_directory_keep_the_old_text(tmp_path, capsys):
             "transcript": given,
             "context_size": None,
             "unreadable_lines": 0,
+            "unavailable_reason": "file_missing",
             "coverage": _coverage_object(
                 files_not_read=[{"file": given, "reason": NOTHING_THERE_REASON}]
             ),
@@ -487,10 +504,18 @@ def test_context_absent_and_not_a_directory_keep_the_old_text(tmp_path, capsys):
 @pytest.mark.parametrize(
     ("text", "first_line", "records", "lines", "complete"),
     [
-        ("", "Context size: unknown — no assistant usage read from {path}", 0, 0, True),
+        ("", (
+            "Context size: unavailable — no Claude Code usage was read from {path}. Check "
+            "that you selected the transcript's format and supplied the intended path, "
+            "then run this command again."
+        ), 0, 0, True),
         (
             json.dumps({"type": "assistant", "message": {}}) + "\n",
-            "Context size: unknown — no assistant usage read from {path}",
+            (
+                "Context size: unavailable — no Claude Code usage was read from {path}. "
+                "Check that you selected the transcript's format and supplied the "
+                "intended path, then run this command again."
+            ),
             1,
             0,
             True,
@@ -504,8 +529,11 @@ def test_context_absent_and_not_a_directory_keep_the_old_text(tmp_path, capsys):
         ),
         (
             f"{BAD_JSON}\n[1, 2]\n",
-            "Context size: unknown — no assistant usage read from {path}"
-            " — 2 unreadable lines skipped in this transcript",
+            (
+                "Context size: unavailable — no Claude Code usage was read from {path}. "
+                "Check that you selected the transcript's format and supplied the "
+                "intended path, then run this command again."
+            ),
             0,
             2,
             False,
@@ -535,7 +563,7 @@ def test_the_verdict_follows_read_completeness_not_size(
     )
 
 
-def test_context_wiring_passes_current_context_as_the_size_reader():
+def test_context_wiring_passes_selected_format_to_the_gauge():
     class ReadLinesOnly:
         def read_lines(self, path):
             return [_response("m1", input_tokens=2, cache_read=3, cache_creation=4)]
@@ -548,5 +576,21 @@ def test_context_wiring_passes_current_context_as_the_size_reader():
     (rich_call,) = [c for c in calls if ast.unparse(c.func) == "context_gauge.read_context"]
     assert len(scalar_calls) == 1  # the one call is the helper's: nothing calls it to be seen
     assert {kw.arg: ast.unparse(kw.value) for kw in rich_call.keywords} == {
-        "size_reader": "context_size_reader"
+        "transcript_format": "args.format"
     }
+
+
+NO_USAGE_MESSAGE = (
+    "Context size: unavailable — no Claude Code usage was read from {path}. Check that "
+    "you selected the transcript's format and supplied the intended path, then run this "
+    "command again."
+)
+MISSING_MESSAGE = (
+    "Context size: unavailable — nothing was there when ka-telemetry went to read {path}. "
+    "Run this command again with the path to a transcript file."
+)
+
+
+def test_context_rejects_an_unsupported_format(capsys):
+    err = _usage_error(["context", "absent.jsonl", "--format", "auto"], capsys)
+    assert "invalid choice" in err and "auto" in err

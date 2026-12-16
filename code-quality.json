@@ -1,0 +1,68 @@
+{
+  "language_roots": {
+    "Python": [
+      "."
+    ]
+  },
+  "exclusions": [
+    "artifacts/**",
+    ".quality-tools/**"
+  ],
+  "production_patterns": [
+    "*",
+    "!tests/**",
+    "!Tests/**",
+    "!**/tests/**",
+    "!**/Tests/**",
+    "!test_*.py",
+    "!**/test_*.py",
+    "!conftest.py",
+    "!**/conftest.py",
+    "!tests.rs",
+    "!**/tests.rs",
+    "!*.test.js",
+    "!**/*.test.js",
+    "!*.test.mjs",
+    "!**/*.test.mjs",
+    "!*.test.cjs",
+    "!**/*.test.cjs",
+    "!*.test.ts",
+    "!**/*.test.ts",
+    "!*.spec.ts",
+    "!**/*.spec.ts",
+    "!*.test.tsx",
+    "!**/*.test.tsx",
+    "!*.spec.tsx",
+    "!**/*.spec.tsx",
+    "!.behave/**"
+  ],
+  "test_patterns": [
+    "tests/**",
+    "Tests/**",
+    "**/tests/**",
+    "**/Tests/**",
+    "test_*.py",
+    "**/test_*.py",
+    "conftest.py",
+    "**/conftest.py",
+    "tests.rs",
+    "**/tests.rs",
+    "*.test.js",
+    "**/*.test.js",
+    "*.test.mjs",
+    "**/*.test.mjs",
+    "*.test.cjs",
+    "**/*.test.cjs",
+    "*.test.ts",
+    "**/*.test.ts",
+    "*.spec.ts",
+    "**/*.spec.ts",
+    "*.test.tsx",
+    "**/*.test.tsx",
+    "*.spec.tsx",
+    "**/*.spec.tsx",
+    ".behave/**"
+  ],
+  "tools_manifest": "code-quality-tools.json",
+  "size_budget": "fail"
+}

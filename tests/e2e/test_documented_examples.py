@@ -223,6 +223,7 @@ TRY_IT_HEADING = "## Try it"
 BUILT_BY_HEADING = "## Built by KensaiApp"
 SUPPORT_HEADING = "## Support"
 VERSIONS_HEADING = "## Versions and the public API"
+OTHER_PROVIDERS_HEADING = "## Other providers"
 CANONICAL = ("pipx", "install", PRODUCT_NAME)
 RECOVERY = ("pipx", "install", "--python", "python3.12", PRODUCT_NAME)
 LIBRARY_PIP = ("python3", "-m", "pip", "install", PRODUCT_NAME)
@@ -760,15 +761,18 @@ def test_every_readme_section_outside_the_two_passages_is_identical_to_f2b7a6e()
         # Try it gained how to get the copy its example runs in; its example is held by the
         # paired-example tests. Support gained the security-report channel and Versions the fact that
         # kensaiapp runs on ka-telemetry; Status moved its list of what is built to the release notes.
+        # Other providers changed in one list item, held by the test after this one.
         if name not in (
             INSTALL_HEADING, RELEASE_HEADING, TRY_IT_HEADING,
-            SUPPORT_HEADING, VERSIONS_HEADING, STATUS_HEADING,
+            SUPPORT_HEADING, VERSIONS_HEADING, STATUS_HEADING, OTHER_PROVIDERS_HEADING,
         ):
             assert after[name] == body, name
     prefix, suffix = around_older_python_passage(before[INSTALL_HEADING])
     install = after[INSTALL_HEADING]
     assert install.startswith(prefix) and install.endswith(suffix)
     assert len(install) > len(prefix) + len(suffix), "the older-Python passage is still there"
+
+
 
 
 def test_preservation_baseline_missing_is_a_failure(tmp_path: Path) -> None:

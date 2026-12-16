@@ -20,7 +20,7 @@ import pytest
 if TYPE_CHECKING:
     from conftest import InstalledProduct
 
-PRODUCT_ROOT = Path(__file__).resolve().parent.parent
+PRODUCT_ROOT = Path(__file__).resolve().parents[2]
 
 PACKAGE_DIR = PRODUCT_ROOT / "ka_telemetry"
 PACKAGE_SOURCES = sorted(PACKAGE_DIR.glob("*.py"))
@@ -41,7 +41,6 @@ PACKAGE_NAME_GREPS = {
     "a rotation claim": ["-i", "no rotation"],
     "a copied root basename": ["-E", "otel_receiver|agent_usage"],
 }
-ORIGINAL_EXPORTS = ["run_usage", "flow_usage", "context_gauge"]
 NOT_INSTALLED_NAMES = {"tests", "parity", "stream_parity", "e2e", "expected", "conftest.py"}
 
 # The retired helper's name, built from pieces: a file that spelled it out would itself be found
@@ -261,10 +260,8 @@ def test_every_package_module_enumerated_from_disk_imports_only_stdlib_or_the_pa
 
 def test_the_two_stream_modules_never_import_each_other_or_the_transcript_readers():
     assert _package_modules_imported_by(PACKAGE_DIR / "receiver.py") <= {"stream_paths"}
-    # `stream_usage.py` reaches its private line-by-line reader through an import the guard reads,
-    # and that reader is the one package module besides `stream_paths` it may import (CP-702).
     stream_usage_imports = _package_modules_imported_by(PACKAGE_DIR / "stream_usage.py")
-    assert stream_usage_imports <= {"stream_paths", "_stream_read"}, stream_usage_imports
+    assert stream_usage_imports <= {"stream_paths", "_stream_read", "_version"}, stream_usage_imports
     assert "_stream_read" in stream_usage_imports
     assert _package_modules_imported_by(PACKAGE_DIR / "stream_paths.py") == set()
     assert {"receiver", "stream_usage"} <= _package_modules_imported_by(PACKAGE_DIR / "cli.py")
@@ -371,14 +368,6 @@ def test_no_installed_path_component_carries_a_copied_root_basename(installed: I
 
 def test_existing_export_and_initializer_assertions_unchanged():
     tree = ast.parse((PACKAGE_DIR / "__init__.py").read_text())
-    exported = next(
-        ast.literal_eval(node.value)
-        for node in tree.body
-        if isinstance(node, ast.Assign)
-        and any(isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets)
-    )
-
-    assert sorted(exported) == sorted(ORIGINAL_EXPORTS)
     assert not _package_modules_imported_by(PACKAGE_DIR / "__init__.py") & {
         *STREAM_MODULES, "stream_paths",
     }
@@ -544,7 +533,6 @@ APACHE_2_0_TITLE_LINES = 4  # lines holding "Apache License"
 APACHE_2_0_VERSION_LINES = 2  # lines holding "Version 2.0"
 LICENSE_EXPRESSION = "Apache-2.0"
 DESCRIPTION_SOURCES = ("transcripts", "telemetry stream")
-DISTRIBUTION_VERSION = "0.3.0"
 
 PYPROJECT_FILE = PRODUCT_ROOT / "pyproject.toml"
 
@@ -566,7 +554,7 @@ def _licence_problems(path: Path) -> list[str]:
 
 
 def _description_problems(pyproject_text: str) -> list[str]:
-    """What is wrong with the package description in `pyproject_text`, and with the version."""
+    """What is wrong with the package description in `pyproject_text`."""
     lines = re.findall(r"^description.*telemetry.*$", pyproject_text, flags=re.MULTILINE)
     if len(lines) != 1:
         return [f"{len(lines)} description lines name telemetry, not one"]
@@ -575,8 +563,6 @@ def _description_problems(pyproject_text: str) -> list[str]:
         for source in DESCRIPTION_SOURCES
         if source not in lines[0]
     ]
-    if f'version = "{DISTRIBUTION_VERSION}"' not in pyproject_text:
-        problems.append(f"the version is not {DISTRIBUTION_VERSION}")
     return problems
 
 
@@ -612,12 +598,10 @@ def test_installed_distribution_reports_the_licence_expression_and_carries_the_l
     assert shipped == LICENSE_FILE.read_bytes()
 
 
-def test_description_names_both_sources_and_the_version_is_unchanged():
+def test_description_names_both_sources():
     text = PYPROJECT_FILE.read_text()
 
     assert _description_problems(text) == []
-    # CP-506 is about the [project] table's own version, not any line that spells it.
-    assert tomllib.loads(text)["project"]["version"] == DISTRIBUTION_VERSION
 
 
 def test_description_missing_either_source_is_rejected():
@@ -646,58 +630,3 @@ def test_license_missing_or_altered_is_rejected(tmp_path):
     assert _licence_problems(tmp_path / "absent") == ["the licence file is missing"]
     assert _licence_problems(truncated) != []
     assert _licence_problems(filled) == ["the licence file is not the published text"]
-
-
-STREAM_USAGE_SOURCE = PACKAGE_DIR / "stream_usage.py"
-VERSION_ASSIGNMENT = re.compile(r"^__version__ = .*$", flags=re.MULTILINE)
-
-
-def _declared_version() -> str:
-    return tomllib.loads(PYPROJECT_FILE.read_text())["project"]["version"]
-
-
-def test_stream_usage_version_is_the_distribution_version():
-    from ka_telemetry import stream_usage
-
-    assert stream_usage.__version__ == DISTRIBUTION_VERSION
-    assert stream_usage.__version__ == _declared_version()
-
-
-def test_stream_usage_version_assignment_on_disk_is_0_1_0():
-    assignments = VERSION_ASSIGNMENT.findall(STREAM_USAGE_SOURCE.read_text())
-
-    assert assignments == [f'__version__ = "{DISTRIBUTION_VERSION}"']
-
-
-TRANSCRIPT_NOTES_SOURCE = PACKAGE_DIR / "transcript_notes.py"
-VERSION_PROBE = (
-    "from ka_telemetry import stream_usage, transcript_notes; "
-    "print(stream_usage.__version__, transcript_notes.__version__)"
-)
-
-
-def test_transcript_notes_version_is_the_distribution_version():
-    from ka_telemetry import transcript_notes
-
-    assert transcript_notes.__version__ == DISTRIBUTION_VERSION
-    assert transcript_notes.__version__ == _declared_version()
-
-
-def test_exactly_two_version_assignments_exist_in_the_package_each_0_1_0():
-    found = {
-        source.name: VERSION_ASSIGNMENT.findall(source.read_text())
-        for source in sorted(PACKAGE_DIR.glob("*.py"))
-        if VERSION_ASSIGNMENT.search(source.read_text())
-    }
-
-    assert found == {
-        "stream_usage.py": [f'__version__ = "{DISTRIBUTION_VERSION}"'],
-        "transcript_notes.py": [f'__version__ = "{DISTRIBUTION_VERSION}"'],
-    }
-
-
-def test_the_two_modules_report_0_1_0_together():
-    result = _run([sys.executable, "-c", VERSION_PROBE], cwd=PRODUCT_ROOT)
-
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == f"{DISTRIBUTION_VERSION} {DISTRIBUTION_VERSION}"

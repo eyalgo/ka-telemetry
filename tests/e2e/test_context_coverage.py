@@ -27,19 +27,30 @@ NO_USAGE = PARITY / "-home-user-code-reader" / "7ef055ef-5823-4b0d-845c-efc5b4fd
 
 FIGURES = "Transcripts read: {files}. Records read: {records}. Unreadable lines: {lines}."
 READ_LINE = "ka-telemetry read {file} to its end, so no file was left unread."
-NOT_READ_FAILED = "Not read: {file} — ka-telemetry could not read it: {reason}."
+NOT_READ_FAILED = (
+    "Not read: {file} — ka-telemetry could not read it: {reason}. Check that this path "
+    "names a readable transcript file, then run this command again."
+)
 NOTHING_THERE_REASON = "nothing was there when ka-telemetry went to read it"
 NOT_READ_NOTHING_THERE = (
-    "Not read: {file} — nothing was there when ka-telemetry went to read it. "
-    "Run this command again with the path to a transcript file."
+    (
+        "Not read: {file} — nothing was there when ka-telemetry went to read it. Run this "
+        "command again with the path to a transcript file."
+    )
 )
 COMPLETE = "Everything the figures above come from was read, with no line unreadable."
 PARTIAL = "The figures above leave out what this report could not read."
 NOT_OPENED = (
-    "Context size: unknown — the transcript {file} could not be opened. "
-    "Run this command again once it can be read."
+    (
+        "Context size: unavailable — ka-telemetry could not read {file}. Check that this "
+        "path names a readable transcript file, then run this command again."
+    )
 )
-NO_USAGE_FIRST = "Context size: unknown — no assistant usage read from {file}"
+NO_USAGE_FIRST = (
+    "Context size: unavailable — no Claude Code usage was read from {file}. Check that "
+    "you selected the transcript's format and supplied the intended path, then run this "
+    "command again."
+)
 BASE_MEMBERS = ["transcript", "context_size", "unreadable_lines"]
 COVERAGE_MEMBERS = ["files_read", "records_read", "files_not_read", "unreadable_lines"]
 BAD_JSON = "not json"
@@ -151,7 +162,7 @@ def test_context_json_on_a_directory_names_it_with_is_a_directory(tmp_path):
 
     assert (done.returncode, done.stderr) == (0, "")
     d = json.loads(done.stdout)
-    assert list(d) == [*BASE_MEMBERS, "unreadable_transcripts", "coverage"]
+    assert list(d) == [*BASE_MEMBERS, "unreadable_transcripts", "unavailable_reason", "coverage"]
     assert (d["context_size"], d["unreadable_lines"], d["unreadable_transcripts"]) == (None, 0, 1)
     assert d["coverage"] == {
         "files_read": 0,
@@ -185,13 +196,13 @@ def test_context_on_a_missing_path_names_the_nothing_there_statement(tmp_path):
 
     assert text == "\n".join(
         [
-            NO_USAGE_FIRST.format(file="absent.jsonl"),
+            MISSING_MESSAGE.format(path="absent.jsonl"),
             FIGURES.format(files=0, records=0, lines=0),
             NOT_READ_NOTHING_THERE.format(file="absent.jsonl"),
             PARTIAL,
         ]
     ) + "\n"
-    assert list(d) == [*BASE_MEMBERS, "coverage"]
+    assert list(d) == [*BASE_MEMBERS, "unavailable_reason", "coverage"]
     assert d["coverage"] == {
         "files_read": 0,
         "records_read": 0,
@@ -208,7 +219,7 @@ def test_context_on_a_path_through_a_regular_file_is_treated_as_missing(tmp_path
 
     assert text == "\n".join(
         [
-            NO_USAGE_FIRST.format(file=through),
+            MISSING_MESSAGE.format(path=through),
             FIGURES.format(files=0, records=0, lines=0),
             NOT_READ_NOTHING_THERE.format(file=through),
             PARTIAL,
@@ -278,8 +289,7 @@ def test_context_on_one_invalid_line_file_reports_zero_records_and_one_unreadabl
 
     assert text == "\n".join(
         [
-            NO_USAGE_FIRST.format(file="one.jsonl")
-            + " — 1 unreadable line skipped in this transcript",
+            NO_USAGE_FIRST.format(file="one.jsonl"),
             FIGURES.format(files=1, records=0, lines=1),
             READ_LINE.format(file="one.jsonl"),
             PARTIAL,
@@ -405,6 +415,19 @@ def test_text_and_json_state_the_same_figures_file_and_reason(tmp_path):
 # ── Usage errors and the other commands ─────────────────────────────────────────────────────────
 
 
+def test_context_help_describes_format_selection_and_json_output(tmp_path):
+    done = run(tmp_path, "context", "--help")
+
+    assert done.returncode == 0
+    assert done.stderr == ""
+    assert "a line of text" not in done.stdout
+    assert "--format {claude,codex}" in done.stdout
+    assert "Omitting this option selects claude." in done.stdout
+    json_lines = [line for line in done.stdout.splitlines() if line.strip().startswith("--json")]
+    assert len(json_lines) == 1
+    assert json_lines[0].split(None, 1)[1] == "Print the result as JSON instead of text."
+
+
 @pytest.mark.parametrize(
     "argv",
     [["context"], ["context", "absent.jsonl", "--no-such-flag"]],
@@ -418,3 +441,223 @@ def test_context_with_no_argument_or_an_unknown_flag_exits_two_with_parser_text(
     assert done.stderr.rstrip("\n").endswith(
         "Run `ka-telemetry context --help` to see what it accepts."
     )
+
+
+from e2e.test_transcript_reports import (
+    world, _command, _fresh, _transcript, _append, BAD_LINE,
+    RUN_FIGURES, COMPLETE_READ, PARTIAL_READ,
+)
+
+
+def _context_text(world, path: str) -> subprocess.CompletedProcess[str]:
+    return _command(world, world["E"], "context", path)
+
+
+def test_context_command_on_every_case_of_the_station(world, tmp_path):
+    root = _fresh(world, tmp_path)
+    clean = _transcript(root)
+    dirty = tmp_path / "dirty.jsonl"
+    shutil.copyfile(clean, dirty)
+    _append(dirty, BAD_LINE, "[1, 2]")
+    only_bad = tmp_path / "only-bad.jsonl"
+    only_bad.write_text(f"{BAD_LINE}\n")
+    directory = tmp_path / "directory.jsonl"
+    directory.mkdir()
+    missing = str(tmp_path / "missing.jsonl")
+    under_file = f"{clean}/x.jsonl"
+    base_members = ["transcript", "context_size", "unreadable_lines"]
+    old_unknown = (
+        "Context size: unavailable — no Claude Code usage was read from {path}. Check "
+        "that you selected the transcript's format and supplied the intended path, then "
+        "run this command again."
+    )
+    nothing_there = "nothing was there when ka-telemetry went to read it"
+    next_action = "Run this command again with the path to a transcript file."
+
+    def read(path, records, lines):
+        figures = RUN_FIGURES.format(files=1, records=records, lines=lines)
+        verdict = COMPLETE_READ if lines == 0 else PARTIAL_READ
+        read_line = f"ka-telemetry read {path} to its end, so no file was left unread."
+        return [figures, read_line, verdict], {
+            "files_read": 1, "records_read": records, "files_not_read": [],
+            "unreadable_lines": lines,
+        }
+
+    def not_read(path, reason, line):
+        return [RUN_FIGURES.format(files=0, records=0, lines=0), line, PARTIAL_READ], {
+            "files_read": 0, "records_read": 0,
+            "files_not_read": [{"file": str(path), "reason": reason}], "unreadable_lines": 0,
+        }
+
+    cases = [
+        (clean, "Context size: 34224 tokens", 34224, 0, base_members, read(clean, 7, 0)),
+        (
+            dirty,
+            "Context size: 34224 tokens — 2 unreadable lines skipped in this transcript",
+            34224,
+            2,
+            base_members,
+            read(dirty, 7, 2),
+        ),
+        (
+            only_bad,
+            old_unknown.format(path=only_bad),
+            None,
+            1,
+            base_members,
+            read(only_bad, 0, 1),
+        ),
+        (
+            directory,
+            NOT_OPENED.format(file=directory),
+            None,
+            0,
+            [*base_members, "unreadable_transcripts"],
+            not_read(
+                directory,
+                "Is a directory",
+                NOT_READ_FAILED.format(file=directory, reason="Is a directory"),
+            ),
+        ),
+        (
+            missing,
+            MISSING_MESSAGE.format(path=missing),
+            None,
+            0,
+            base_members,
+            not_read(
+                missing, nothing_there, f"Not read: {missing} — {nothing_there}. {next_action}"
+            ),
+        ),
+        (
+            under_file,
+            MISSING_MESSAGE.format(path=under_file),
+            None,
+            0,
+            base_members,
+            not_read(
+                under_file,
+                nothing_there,
+                f"Not read: {under_file} — {nothing_there}. {next_action}",
+            ),
+        ),
+    ]
+
+    for path, first_line, size, lines, members, (statement_lines, coverage) in cases:
+        as_text = _context_text(world, str(path))
+        as_json = _command(world, world["E"], "context", str(path), "--json")
+
+        assert (as_text.returncode, as_text.stderr) == (0, "")
+        assert as_text.stdout == "\n".join([first_line, *statement_lines]) + "\n"
+        assert (as_json.returncode, as_json.stderr) == (0, "")
+        payload = json.loads(as_json.stdout)
+        assert list(payload) == [
+            *members, *(["unavailable_reason"] if size is None else []), "coverage"
+        ]
+        if size is None:
+            expected_reason = ("file_unreadable" if str(path) == str(directory) else
+                               "no_usage" if str(path) == str(only_bad) else "file_missing")
+            assert payload["unavailable_reason"] == expected_reason
+        assert (payload["transcript"], payload["context_size"], payload["unreadable_lines"]) == (
+            str(path),
+            size,
+            lines,
+        )
+        assert payload["coverage"] == coverage
+        assert list(payload["coverage"]) == [
+            "files_read", "records_read", "files_not_read", "unreadable_lines",
+        ]
+        if "unreadable_transcripts" in payload:
+            assert payload["unreadable_transcripts"] == 1
+
+
+
+NO_USAGE_MESSAGE = (
+    "Context size: unavailable — no Claude Code usage was read from {path}. Check that "
+    "you selected the transcript's format and supplied the intended path, then run this "
+    "command again."
+)
+MISSING_MESSAGE = (
+    "Context size: unavailable — nothing was there when ka-telemetry went to read {path}. "
+    "Run this command again with the path to a transcript file."
+)
+
+
+def codex_line(**usage):
+    return json.dumps({"type": "event_msg", "payload": {"type": "token_count", "info": {
+        "last_token_usage": usage, "total_token_usage": {"input_tokens": 999999},
+    }}})
+
+
+def test_context_explicit_format_has_no_path_heuristic(tmp_path):
+    name = "claude.jsonl"
+    (tmp_path / name).write_text(codex_line(input_tokens=42, cached_input_tokens=90,
+                                          output_tokens=70) + "\n")
+    for options, size in (((), None), (("--format", "claude"), None),
+                          (("--format", "codex"), 42)):
+        text = run(tmp_path, "context", name, *options)
+        done = run(tmp_path, "context", name, *options, "--json")
+        assert (text.returncode, text.stderr, done.returncode, done.stderr) == (0, "", 0, "")
+        payload = json.loads(done.stdout)
+        assert payload["context_size"] == size
+        if size is None:
+            assert payload["unavailable_reason"] == "no_usage"
+            assert "no Claude Code usage was read" in text.stdout
+            assert "transcript_format" not in payload
+        else:
+            assert text.stdout.splitlines()[0] == "Latest measured request input: 42 tokens"
+            assert payload["transcript_format"] == "codex"
+            assert payload["measurement"] == "latest_request_input"
+            assert "unavailable_reason" not in payload
+
+
+@pytest.mark.parametrize("format", ["claude", "codex"])
+def test_context_formats_report_zero_and_each_reason(tmp_path, format):
+    def event(**usage):
+        if format == "codex":
+            return codex_line(**usage)
+        return json.dumps({"type": "assistant", "message": {"usage": usage}})
+
+    cases = [
+        ("zero", event(input_tokens=0), 0, None, 1, 1, "0 tokens"),
+        ("missing-input", event(input_tokens=12) + "\n" + event(output_tokens=9),
+         None, "latest_usage_missing_input", 1, 2, "has no usable input"),
+        ("no-usage", '{}', None, "no_usage", 1, 1, "usage was read"),
+        ("missing", None, None, "file_missing", 0, 0, "nothing was there"),
+        ("directory", None, None, "file_unreadable", 0, 0, "could not read"),
+    ]
+    (tmp_path / "directory").mkdir()
+    for name, content, size, reason, files, records, words in cases:
+        if content is not None:
+            (tmp_path / name).write_text(content + "\n")
+        text = run(tmp_path, "context", name, "--format", format)
+        done = run(tmp_path, "context", name, "--format", format, "--json")
+        assert (text.returncode, text.stderr, done.returncode, done.stderr) == (0, "", 0, "")
+        payload = json.loads(done.stdout)
+        assert payload["context_size"] == size
+        assert payload.get("unavailable_reason") == reason
+        assert words in text.stdout.splitlines()[0]
+        coverage = payload["coverage"]
+        assert (coverage["files_read"], coverage["records_read"]) == (files, records)
+        assert FIGURES.format(files=files, records=records, lines=0) in text.stdout
+        assert (COMPLETE if files else PARTIAL) in text.stdout
+        if reason == "file_unreadable":
+            assert payload["unreadable_transcripts"] == 1
+            assert coverage["files_not_read"] == [{"file": name, "reason": "Is a directory"}]
+            assert "Is a directory" in text.stdout
+
+
+def test_codex_coverage_includes_readable_records_without_usage(tmp_path):
+    (tmp_path / "t").write_text('{}\n' + codex_line(input_tokens=42) + "\nnot json\n")
+    text = run(tmp_path, "context", "t", "--format", "codex")
+    done = run(tmp_path, "context", "t", "--format", "codex", "--json")
+    assert (text.returncode, text.stderr, done.returncode, done.stderr) == (0, "", 0, "")
+    payload = json.loads(done.stdout)
+    assert payload["context_size"] == 42
+    assert payload["coverage"] == {
+        "files_read": 1, "records_read": 2, "files_not_read": [], "unreadable_lines": 1,
+    }
+    assert text.stdout.splitlines()[0] == (
+        "Latest measured request input: 42 tokens — 1 unreadable line skipped in this transcript"
+    )
+    assert PARTIAL in text.stdout

@@ -38,8 +38,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, TextIO
 
-__version__ = "0.3.0"
-
 DEFAULT_SIZES_BYTES = (100_000_000, 300_000_000, 1_000_000_000)
 
 LOGS_FILE_NAME = "logs.jsonl"

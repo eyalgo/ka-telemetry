@@ -1,0 +1,179 @@
+{
+  "schema": 1,
+  "process_timeout_seconds": 120,
+  "tools": {
+    "scc": {
+      "version": "4.1.0",
+      "command": [
+        "scc"
+      ],
+      "version_arguments": [
+        "--version"
+      ],
+      "source": "https://github.com/boyter/scc/releases/tag/v4.1.0",
+      "archives": {
+        "Darwin_arm64": {
+          "url": "https://github.com/boyter/scc/releases/download/v4.1.0/scc_Darwin_arm64.tar.gz",
+          "sha256": "7201c7aa4aace058d43308462cba72adb18f6094c08c0741727455976d0a0747"
+        },
+        "Linux_x86_64": {
+          "url": "https://github.com/boyter/scc/releases/download/v4.1.0/scc_Linux_x86_64.tar.gz",
+          "sha256": "c7328436d3027f4357d3d7853f7dc3ac2bbcb4ca08f1adad91a27c593884079b"
+        }
+      },
+      "output_schema": "JSON array; Files[].Location, Lines, Code, Comment, Blank, Bytes",
+      "adapter": "kensai.adapters.code_quality.scc.Scc"
+    },
+    "jscpd": {
+      "version": "5.4.3",
+      "command": [
+        "jscpd"
+      ],
+      "version_arguments": [
+        "--version"
+      ],
+      "source": "https://www.npmjs.com/package/jscpd/v/5.4.3",
+      "npm_integrity": "sha512-2Ult/j407sgAx4Z8kW4nOB3wfGwvtyKyPN9XE+tbvNEP/QemBN8pijKtG6zC+8nfMuIiiWjNcez7VZo5ZjJRtA==",
+      "node": ">=18",
+      "platform_packages": {
+        "darwin-arm64": {
+          "package": "jscpd-darwin-arm64",
+          "version": "5.4.3",
+          "npm_integrity": "sha512-2Zu6FrML6exhznj4hryUrnfVRM6dmfH0N7nldeY09cs7fA2TRQD+xzo5wA7SIqzhRDaUo0CBPBNVJz/XFmUEbg=="
+        },
+        "linux-x64-gnu": {
+          "package": "jscpd-linux-x64-gnu",
+          "version": "5.4.3",
+          "npm_integrity": "sha512-BbL0HypadbjpxNfK/KY4CfpD4sCd2zf9HpFnGwwOjdryjdTG098isft/95BiS/XvZjVT3p6lwLf5ToI97OoqCg=="
+        }
+      },
+      "output_schema": "statistics.total counts, summary.files[] analysed-file inventory and duplicates[].firstFile/secondFile",
+      "adapter": "kensai.adapters.code_quality.jscpd.Jscpd"
+    },
+    "shellmetrics": {
+      "version": "0.5.0",
+      "source_revision": "b3bfff2af6880443112cdbf2ea449440b30ab9b0",
+      "source": "https://raw.githubusercontent.com/shellspec/shellmetrics/b3bfff2af6880443112cdbf2ea449440b30ab9b0/shellmetrics",
+      "sha256": "1aab5caf551811a506f11e569a1c4cf00ddd960d9212428531efb075f45d0a5d",
+      "adapter": "kensai.adapters.code_quality.shellmetrics.ShellMetrics",
+      "output_schema": "CSV file,func,lineno,lloc,ccn,lines,comment,blank with begin/main/end rows; --pretty marked function headers above wrapper indentation validate completeness"
+    },
+    "shellcheck": {
+      "version": "0.12.0",
+      "command": [
+        "shellcheck"
+      ],
+      "version_arguments": [
+        "--version"
+      ],
+      "source": "https://github.com/koalaman/shellcheck/releases/tag/v0.12.0",
+      "adapter": "kensai.adapters.code_quality.shellcheck.ShellCheck",
+      "output_schema": "json1 comments with original file, coordinates, level, code and message",
+      "archives": {
+        "Darwin_arm64": {
+          "url": "https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.darwin.aarch64.tar.xz",
+          "sha256": "4ea9ce683eb2a3350fb87940161b0c2c15e5d98dff3f410860401c9c9664c11a"
+        },
+        "Linux_arm64": {
+          "url": "https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.aarch64.tar.xz",
+          "sha256": "ce1d8583a588c1065afc6808ee2d80746d463228323281e625300b3c5df35491"
+        },
+        "Linux_x86_64": {
+          "url": "https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.x86_64.tar.xz",
+          "sha256": "28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754"
+        }
+      }
+    },
+    "rust-code-analysis": {
+      "version": "0.0.25",
+      "command": [
+        "rust-code-analysis-cli"
+      ],
+      "source": "https://github.com/mozilla/rust-code-analysis/tree/v0.0.25",
+      "output_schema": "unit/spaces metrics.nom and metrics.cyclomatic; -d syntax tree preflight",
+      "adapter": "kensai.adapters.code_quality.rust_code_analysis.RustCodeAnalysis",
+      "archives": {
+        "Linux_x86_64": {
+          "url": "https://github.com/mozilla/rust-code-analysis/releases/download/v0.0.25/rust-code-analysis-linux-cli-x86_64.tar.gz",
+          "sha256": "9ec2a217b8ff191e02dab5d5f2eee6158b63fd975c532b2c5d67c2e6c7249894"
+        }
+      }
+    },
+    "lizard": {
+      "version": "1.26.1",
+      "command": [
+        "lizard"
+      ],
+      "source": "https://pypi.org/project/lizard/1.26.1/",
+      "output_schema": "CSV 11 columns; Swift dump-parse declaration completeness",
+      "adapter": "kensai.adapters.code_quality.lizard.Lizard"
+    }
+  },
+  "runtimes": {
+    "node": {
+      "version": "26.10.0",
+      "command": [
+        "node",
+        "--version"
+      ],
+      "archive": {
+        "url": "https://nodejs.org/dist/v26.10.0/node-v26.10.0-linux-x64.tar.xz",
+        "sha256": "ca70e9e349de048b9522abb3adc05b3bd6f43c5ffd3ec57916c7da292f59f022"
+      }
+    },
+    "swift": {
+      "version": "6.4.2",
+      "command": [
+        "swiftc"
+      ],
+      "source": "https://www.swift.org/download/"
+    },
+    "python": {
+      "version": "3.14.5",
+      "command": [
+        "python3"
+      ],
+      "source": "https://www.python.org/downloads/release/python-3145/",
+      "archive": {
+        "url": "https://releases.astral.sh/github/python-build-standalone/releases/download/20260510/cpython-3.14.5%2B20260510-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
+        "sha256": "dc10977b0db3bef1ee2275107fde6fe9c148135b556fa352e83c6baa67d17ed6"
+      }
+    }
+  },
+  "parser_profiles": {
+    "darwin-bash-3.2.57": {
+      "identity": "GNU bash, version 3.2.57(1)-release (arm64-apple-darwin25)",
+      "command": [
+        "/bin/bash"
+      ],
+      "install_identity": "macOS system Bash"
+    },
+    "linux-bash-5.2.37": {
+      "identity": "GNU bash, version 5.2.37(1)-release (aarch64-unknown-linux-musl)",
+      "command": [
+        "/usr/local/bin/bash"
+      ],
+      "install_identity": "docker.io/library/bash@sha256:6f9da1206d65f58e10a8161cf58e6e29dcfdb8d0568e403231acf93e911a2130"
+    },
+    "linux-arm64-bash-5.2.21": {
+      "identity": "GNU bash, version 5.2.21(1)-release (aarch64-unknown-linux-gnu)",
+      "command": [
+        "/bin/bash"
+      ],
+      "install_identity": "docker.io/library/ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391"
+    },
+    "linux-bash-5.2.21": {
+      "identity": "GNU bash, version 5.2.21(1)-release (x86_64-pc-linux-gnu)",
+      "command": [
+        "/bin/bash"
+      ],
+      "install_identity": "docker.io/library/swift@sha256:a4dbf72e959a764258da8708c4cb220bbd2f478394b4cb5fd775f6da413c8af8"
+    }
+  },
+  "ci_image": "docker.io/library/swift@sha256:a4dbf72e959a764258da8708c4cb220bbd2f478394b4cb5fd775f6da413c8af8",
+  "default_profiles": {
+    "darwin": "darwin-bash-3.2.57",
+    "linux": "linux-bash-5.2.21",
+    "linux-aarch64": "linux-arm64-bash-5.2.21"
+  }
+}

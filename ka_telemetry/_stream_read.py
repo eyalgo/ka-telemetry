@@ -9,12 +9,11 @@ report prints, never on how many lines there are.
 Private on purpose: no name here is offered to a caller, and `stream_usage` stays the one facade.
 The report it builds from this module's fold is byte-for-byte the report the whole-file path built.
 
-Imports: the standard library and `ka_telemetry.stream_usage`, nothing else.
+Imports: the standard library and forward-only private leaves; facade values arrive as inputs.
 """
 
 from __future__ import annotations
 
-import codecs
 import json
 import math
 from collections import OrderedDict
@@ -25,160 +24,24 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from ka_telemetry import stream_usage
+from functools import partial
 
-# ── An exact total that keeps no addends ─────────────────────────────────────
+from ka_telemetry import _stream_read_bindings as _bindings
+from ka_telemetry._stream_read_bindings import (
+    ReaderBindings,
+    RecordOperations,
+    ValueFactories,
+    ReadInputs,
+    RowInputs,
+)
+from ka_telemetry.stream_usage_log_decode import read_log_lines
 
-
-class _Total:
-    """`stream_usage._total` taken one value at a time. Whole counts add as integers while every
-    value is one; the moment any value is a float, the answer is what `math.fsum` gives over all of
-    them, correctly rounded, whatever order they arrived in.
-
-    `math.fsum` keeps a short list of nonoverlapping floating partials and never the addends, and
-    so does this: the partials are advanced with the same steps, in the same order, as the
-    interpreter's own `fsum`, so the rounding, the final type, and the point where an overflow or a
-    `-inf + inf` is raised are the interpreter's. Each integer is converted to a float on its own,
-    as `fsum` converts the items it is handed, and never as an already-combined subtotal.
-
-    Whether the answer will use `fsum` is not known until the last value, so the partials are always
-    advanced and anything that goes wrong in them is held, not raised. A total that never met a
-    float answers with the integer sum and never sees the held failure; one that did raises it from
-    `result`, where `fsum` would have raised it."""
-
-    __slots__ = ("_integers", "_float_seen", "_partials", "_special", "_infinite", "_failure")
-
-    def __init__(self) -> None:
-        self._integers = 0
-        self._float_seen = False
-        self._partials: list[float] = []
-        self._special = 0.0
-        self._infinite = 0.0
-        self._failure: Exception | None = None
-
-    def add(self, value: int | float) -> None:
-        if isinstance(value, float):
-            self._float_seen = True
-        else:
-            self._integers += value
-        if self._failure is None:
-            try:
-                self._advance_partials(float(value))
-            except (OverflowError, ValueError) as failure:
-                self._failure = failure
-
-    def _advance_partials(self, addend: float) -> None:
-        """One step of `math.fsum` over the partials, with a nonfinite addend or an intermediate
-        overflow ending the exact part, as the interpreter's loop does."""
-        carried = addend
-        kept = 0
-        partials = self._partials
-        for partial in partials:
-            if abs(carried) < abs(partial):
-                larger, smaller = partial, carried
-            else:
-                larger, smaller = carried, partial
-            high = larger + smaller
-            low = smaller - (high - larger)
-            if low != 0.0:
-                partials[kept] = low
-                kept += 1
-            carried = high
-        del partials[kept:]
-        if carried == 0.0:
-            return
-        if math.isfinite(carried):
-            partials.append(carried)
-            return
-        if math.isfinite(addend):
-            raise OverflowError("intermediate overflow in fsum")
-        if math.isinf(addend):
-            self._infinite += addend
-        self._special += addend
-        partials.clear()
-
-    def result(self) -> int | float:
-        if not self._float_seen:
-            return self._integers
-        if self._failure is not None:
-            raise self._failure
-        if self._special != 0.0:
-            if math.isnan(self._infinite):
-                raise ValueError("-inf + inf in fsum")
-            return self._special
-        return _rounded(self._partials)
-
-
-def _rounded(partials: list[float]) -> float:
-    """The sum of nonoverlapping `partials`, rounded half to even across all of them: the closing
-    step of `math.fsum`."""
-    remaining = len(partials)
-    if remaining == 0:
-        return 0.0
-    remaining -= 1
-    high = partials[remaining]
-    low = 0.0
-    while remaining > 0:
-        previous = high
-        remaining -= 1
-        step = partials[remaining]
-        high = previous + step
-        low = step - (high - previous)
-        if low != 0.0:
-            break
-    below = partials[remaining - 1] if remaining > 0 else 0.0
-    if (low < 0.0 and below < 0.0) or (low > 0.0 and below > 0.0):
-        doubled = low * 2.0
-        candidate = high + doubled
-        if doubled == candidate - high:
-            high = candidate
-    return high
+from ka_telemetry._stream_read_totals import _Total, _rounded
 
 
 # ── A file divided into lines as `str.splitlines()` divides it ───────────────
 
-# The size of one read. A line longer than this is still one line, so the size bounds the work
-# done at a time and not the length of anything.
-_CHUNK_SIZE = 1 << 20
-
-
-def _logical_lines(handle: Any, chunk_size: int = _CHUNK_SIZE) -> Iterator[str]:
-    """The lines `str.splitlines()` would give for everything `handle` holds, decoded as UTF-8 with
-    replacement, read `chunk_size` at a time so only the line still unfinished is carried forward.
-    `handle` answers `read(size)` with bytes or text and an empty answer at the end.
-
-    The division is `str.splitlines()`'s own, applied to each chunk, so every break it recognises
-    is a break here. Two places need more than that. A chunk can end in a carriage return, which
-    ends its line at once and may be the first half of a CRLF: the line feed that opens the next
-    chunk is then part of that break and is dropped. A chunk can also end in the middle of a line,
-    which is held until the chunk that finishes it."""
-    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-    unfinished: list[str] = []
-    drop_line_feed = False
-    while True:
-        raw = handle.read(chunk_size)
-        text = decoder.decode(raw, final=not raw) if isinstance(raw, bytes) else raw
-        if text and drop_line_feed:
-            text = text.removeprefix("\n")
-            drop_line_feed = False
-        if text:
-            drop_line_feed = text.endswith("\r")
-            lines = text.splitlines()
-            cut_mid_line = bool(lines[-1]) and text.endswith(lines[-1])
-            finished = lines[:-1] if cut_mid_line else lines
-            if finished:
-                finished[0] = "".join(unfinished) + finished[0]
-                unfinished.clear()
-                yield from finished
-            if cut_mid_line:
-                unfinished.append(lines[-1])
-        if not raw:
-            break
-    if unfinished:
-        yield "".join(unfinished)
-
-
-# ── An error that waits for the phase that would have raised it ──────────────
+from ka_telemetry._stream_read_lines import _CHUNK_SIZE, _logical_lines
 
 
 class _Held:
@@ -203,26 +66,24 @@ class _Held:
             raise self.failure
 
 
-# ── The sums one group keeps ─────────────────────────────────────────────────
-
-
 class _Figures:
     """For one group of records, one `_Total` for each named field and the count of records whose
     value for it was present and not a number: what `_summed_field` and `_invalid_value_counts`
     compute over a group's records, taken a record at a time."""
 
-    __slots__ = ("_names", "_totals", "_invalid")
+    __slots__ = ("_bindings", "_names", "_totals", "_invalid")
 
-    def __init__(self, names: tuple[str, ...]) -> None:
+    def __init__(self, names: tuple[str, ...], *, bindings: _bindings.ReaderBindings) -> None:
+        self._bindings = bindings
         self._names = names
         self._totals = tuple(_Total() for _ in names)
         self._invalid = [0] * len(names)
 
-    def add(self, record: stream_usage.LogRecord) -> None:
+    def add(self, record: _bindings.LogRecord) -> None:
         attrs = record.record_attrs
         for index, name in enumerate(self._names):
-            self._totals[index].add(stream_usage.as_number(attrs.get(name)))
-            if name in attrs and stream_usage._number_or_none(attrs[name]) is None:
+            self._totals[index].add(self._bindings.records.as_number(attrs.get(name)))
+            if name in attrs and self._bindings.records._number_or_none(attrs[name]) is None:
                 self._invalid[index] += 1
 
     def sums(self) -> list[int | float]:
@@ -249,10 +110,12 @@ class _Figures:
         return {name: count for name, count in zip(self._names, self._invalid) if count}
 
 
-# ── One row per agent ────────────────────────────────────────────────────────
-
-
-def _row_key(record: stream_usage.LogRecord, prefix: str | None) -> tuple:
+def _row_key(
+    record: _bindings.LogRecord,
+    prefix: str | None,
+    *,
+    label_attrs: Callable[[_bindings.LogRecord, str | None], dict[str, Any]],
+) -> tuple:
     """The key `agent_rows` groups a record under: the four identifying attributes, and the sorted
     labels the chosen prefix reads."""
     attrs = record.record_attrs
@@ -261,7 +124,7 @@ def _row_key(record: stream_usage.LogRecord, prefix: str | None) -> tuple:
         attrs.get("workflow.run_id"),
         attrs.get("query_source"),
         attrs.get("agent.name"),
-        tuple(sorted(stream_usage._label_attrs(record, prefix).items())),
+        tuple(sorted(label_attrs(record, prefix).items())),
     )
 
 
@@ -287,7 +150,7 @@ def _agent_type_sort_key(agent_type: Any) -> tuple[int, Any]:
     return (1, agent_type) if isinstance(agent_type, str) else (2, agent_type)
 
 
-def _subagent_sort_key(row: stream_usage.SubagentRow) -> tuple[tuple[int, Any], tuple[int, Any]]:
+def _subagent_sort_key(row: _bindings.SubagentRow) -> tuple[tuple[int, Any], tuple[int, Any]]:
     """The one key every completed-agent row ordering sorts by, the folded rows and the batch rows
     alike: the session as the session ordering reads it (a missing or falsy id is the empty id),
     then the agent type as `_agent_type_sort_key` reads it. It orders rows and groups none."""
@@ -303,15 +166,16 @@ def _is_numeric_agent_type(agent_type: Any) -> bool:
 class _RowGroup:
     """What one agent row needs of its records: the models seen, how many records, the six sums."""
 
-    __slots__ = ("_models", "_model_failure", "_count", "_figures")
+    __slots__ = ("_bindings", "_models", "_model_failure", "_count", "_figures")
 
-    def __init__(self) -> None:
+    def __init__(self, *, bindings: _bindings.ReaderBindings) -> None:
+        self._bindings = bindings
         self._models: set[Any] = set()
         self._model_failure: TypeError | None = None
         self._count = 0
-        self._figures = _Figures(stream_usage.SUMMED_FIELDS)
+        self._figures = _Figures(bindings.values.SUMMED_FIELDS, bindings=bindings)
 
-    def add(self, record: stream_usage.LogRecord) -> None:
+    def add(self, record: _bindings.LogRecord) -> None:
         self._count += 1
         model = record.record_attrs.get("model")
         if model is not None and self._model_failure is None:
@@ -321,13 +185,13 @@ class _RowGroup:
                 self._model_failure = failure
         self._figures.add(record)
 
-    def row(self, key: tuple) -> stream_usage.AgentRow:
+    def row(self, key: tuple) -> _bindings.AgentRow:
         if self._model_failure is not None:
             raise self._model_failure
         session_id, workflow_run_id, query_source, agent_name, label_items = key
         models = tuple(sorted(self._models))
         sums = self._figures.sums()
-        return stream_usage.AgentRow(
+        return self._bindings.values.AgentRow(
             session_id=session_id,
             workflow_run_id=workflow_run_id,
             query_source=query_source,
@@ -349,68 +213,68 @@ class _RowTable:
     """The agent rows of one grouping, in the order each key was first seen. Its size is the
     number of distinct rows, never the number of records."""
 
-    __slots__ = ("_prefix", "_groups", "_held", "_rows")
+    __slots__ = ("_bindings", "_prefix", "_groups", "_held", "_rows")
 
-    def __init__(self, prefix: str | None) -> None:
+    def __init__(self, prefix: str | None, *, bindings: _bindings.ReaderBindings) -> None:
+        self._bindings = bindings
         self._prefix = prefix
         self._groups: dict[tuple, _RowGroup] = {}
         self._held = _Held()
-        self._rows: tuple[stream_usage.AgentRow, ...] | None = None
+        self._rows: tuple[_bindings.AgentRow, ...] | None = None
 
-    def add(self, record: stream_usage.LogRecord) -> None:
+    def add(self, record: _bindings.LogRecord) -> None:
         if self._held.failure is not None:
             return
         try:
-            key = _row_key(record, self._prefix)
+            key = _row_key(record, self._prefix, label_attrs=self._bindings.records._label_attrs)
             group = self._groups.get(key)
             if group is None:
-                group = self._groups[key] = _RowGroup()
+                group = self._groups[key] = _RowGroup(bindings=self._bindings)
             group.add(record)
         except Exception as failure:  # a key that cannot be hashed; raised where agent_rows raises
             self._held.hold(failure)
 
-    def rows(self) -> tuple[stream_usage.AgentRow, ...]:
+    def rows(self) -> tuple[_bindings.AgentRow, ...]:
         if self._rows is None:
             self._held.release()
             self._rows = tuple(group.row(key) for key, group in self._groups.items())
         return self._rows
 
 
-# ── The Agent-tool agents ────────────────────────────────────────────────────
-
-
 class _SubagentGroup:
-    __slots__ = ("count", "figures")
+    __slots__ = ("_bindings", "count", "figures")
 
-    def __init__(self) -> None:
+    def __init__(self, *, bindings: _bindings.ReaderBindings) -> None:
+        self._bindings = bindings
         self.count = 0
-        self.figures = _Figures(stream_usage.SUBAGENT_FIELDS)
+        self.figures = _Figures(bindings.values.SUBAGENT_FIELDS, bindings=bindings)
 
 
 class _SubagentTable:
     """The completed-agent rows: one group per `(session.id, agent_type)`."""
 
-    __slots__ = ("_groups", "_held", "_rows")
+    __slots__ = ("_bindings", "_groups", "_held", "_rows")
 
-    def __init__(self) -> None:
+    def __init__(self, *, bindings: _bindings.ReaderBindings) -> None:
+        self._bindings = bindings
         self._groups: dict[tuple, _SubagentGroup] = {}
         self._held = _Held()
-        self._rows: tuple[stream_usage.SubagentRow, ...] | None = None
+        self._rows: tuple[_bindings.SubagentRow, ...] | None = None
 
-    def add(self, record: stream_usage.LogRecord) -> None:
+    def add(self, record: _bindings.LogRecord) -> None:
         if self._held.failure is not None:
             return
         try:
             key = (record.record_attrs.get("session.id"), record.record_attrs.get("agent_type"))
             group = self._groups.get(key)
             if group is None:
-                group = self._groups[key] = _SubagentGroup()
+                group = self._groups[key] = _SubagentGroup(bindings=self._bindings)
             group.count += 1
             group.figures.add(record)
         except Exception as failure:  # a key that cannot be hashed; raised where subagent_rows does
             self._held.hold(failure)
 
-    def rows(self) -> tuple[stream_usage.SubagentRow, ...]:
+    def rows(self) -> tuple[_bindings.SubagentRow, ...]:
         if self._rows is None:
             self._held.release()
             built = []
@@ -418,7 +282,7 @@ class _SubagentTable:
                 invalid = group.figures.invalid_counts()
                 duration_ms, total_tool_uses = group.figures.sums()
                 built.append(
-                    stream_usage.SubagentRow(
+                    self._bindings.values.SubagentRow(
                         session_id=session_id,
                         agent_type=agent_type,
                         count=group.count,
@@ -453,9 +317,6 @@ class _SubagentTable:
         )
 
 
-# ── One side of `--compare` ──────────────────────────────────────────────────
-
-
 class TotalsMode(str, Enum):
     """How a `--compare` side finishes a sum across sessions. `STRICT` keeps every failure; `TEXT`
     and `JSON` leave out a cross-session figure that cannot be added up, and `TEXT` also one the
@@ -483,18 +344,19 @@ class _CompareSide:
     whether they came from more than one session (`None`, for a request that carries no session,
     is a session like any other), which is the only case a sum can be left out of."""
 
-    __slots__ = ("matched", "_runs", "_figures", "_session", "_spans_sessions")
+    __slots__ = ("_bindings", "matched", "_runs", "_figures", "_session", "_spans_sessions")
 
-    def __init__(self) -> None:
+    def __init__(self, *, bindings: _bindings.ReaderBindings) -> None:
+        self._bindings = bindings
         self.matched = False
         self._runs: set[str] = set()
-        self._figures = _Figures(stream_usage.SUMMED_FIELDS)
+        self._figures = _Figures(bindings.values.SUMMED_FIELDS, bindings=bindings)
         self._session: Any = _NO_SESSION_YET
         self._spans_sessions = False
 
-    def add(self, record: stream_usage.LogRecord, prefix: str | None) -> None:
+    def add(self, record: _bindings.LogRecord, prefix: str | None) -> None:
         self.matched = True
-        self._runs.add(stream_usage._run_key(record, prefix))
+        self._runs.add(self._bindings.records._run_key(record, prefix))
         self._figures.add(record)
         session = record.record_attrs.get(_SESSION_ID_KEY)
         if self._session is _NO_SESSION_YET:
@@ -504,7 +366,7 @@ class _CompareSide:
 
     def group(
         self, value: str, *, totals_mode: TotalsMode | str = TotalsMode.STRICT
-    ) -> stream_usage.CompareGroup | None:
+    ) -> _bindings.CompareGroup | None:
         """The side's group, or `None` when nothing matched. In `text` or `json` mode a sum over
         more than one session that cannot be added up is `None` in the group, as is the mean
         derived from it; `strict` raises, as does a sum over a single session in any mode."""
@@ -518,17 +380,24 @@ class _CompareSide:
         return _compare_group_of(
             value,
             len(self._runs),
-            stream_usage.CompareTotals(**dict(zip(stream_usage.SUMMED_FIELDS, sums))),
+            self._bindings.values.CompareTotals(
+                **dict(zip(self._bindings.values.SUMMED_FIELDS, sums))
+            ),
             self._figures.invalid_counts(),
+            totals_factory=self._bindings.values.CompareTotals,
+            group_factory=self._bindings.values.CompareGroup,
         )
 
 
 def _compare_group_of(
     value: str,
     run_count: int,
-    totals: stream_usage.CompareTotals,
+    totals: _bindings.CompareTotals,
     invalid_values: dict[str, int],
-) -> stream_usage.CompareGroup:
+    *,
+    totals_factory: Callable[..., _bindings.CompareTotals],
+    group_factory: Callable[..., _bindings.CompareGroup],
+) -> _bindings.CompareGroup:
     """One compare side from its value, the runs it came from, its six sums and the counts of
     values left out of them: each sum divided by the run count, none when there are no runs. A sum
     that is `None` has a mean that is `None`. The one body behind `stream_usage.compare` and the
@@ -539,10 +408,10 @@ def _compare_group_of(
             return None
         return total / run_count if run_count else 0.0
 
-    mean_per_run = stream_usage.CompareTotals(
+    mean_per_run = totals_factory(
         **{figure.name: mean_of(getattr(totals, figure.name)) for figure in fields(totals)}
     )
-    return stream_usage.CompareGroup(
+    return group_factory(
         value=value,
         run_count=run_count,
         totals=totals,
@@ -556,9 +425,11 @@ def _compare_result_of(
     attr: str,
     a_value: str,
     b_value: str,
-    a: stream_usage.CompareGroup | None,
-    b: stream_usage.CompareGroup | None,
-) -> stream_usage.CompareResult:
+    a: _bindings.CompareGroup | None,
+    b: _bindings.CompareGroup | None,
+    *,
+    result_factory: Callable[..., _bindings.CompareResult],
+) -> _bindings.CompareResult:
     """The two sides held against each other: B's per-run mean cost less A's, and B's over A's
     when A's is not zero. Both are `None` unless both sides matched something and both sides'
     mean cost is available."""
@@ -573,26 +444,30 @@ def _compare_result_of(
         diff = b.mean_cost_per_run - a.mean_cost_per_run
         if a.mean_cost_per_run:
             ratio = b.mean_cost_per_run / a.mean_cost_per_run
-    return stream_usage.CompareResult(
+    return result_factory(
         attr=attr, a_value=a_value, b_value=b_value, a=a, b=b, diff=diff, ratio=ratio
     )
 
 
 def _shown_checks_of(
-    whole_session_rows: tuple[stream_usage.AgentRow, ...],
+    whole_session_rows: tuple[_bindings.AgentRow, ...],
     metric_points: Any,
     invalid_metric_values: dict[str, int],
     shown_sessions: set[str | None],
-) -> tuple[stream_usage.SessionMetricsCheck, ...]:
+    *,
+    invalid_costs: Callable[..., dict[str, int]],
+    check_metrics: Callable[..., tuple[_bindings.SessionMetricsCheck, ...]],
+    check_factory: Callable[..., _bindings.SessionMetricsCheck],
+) -> tuple[_bindings.SessionMetricsCheck, ...]:
     """The metric is a whole session's, so it is held against the session's whole log cost, never
     the `--where`-narrowed rows: `whole_session_rows` are every row of every session, and only the
     sessions in `shown_sessions` are kept. The two counts of values left out follow the figure
     they stand beside: the request-cost count is taken over the same whole-session rows, and the
     metric count is `invalid_metric_values`. The one body behind `stream_usage._shown_checks` and
     the folded report."""
-    invalid_log = stream_usage._invalid_costs_by_session(whole_session_rows)
+    invalid_log = invalid_costs(whole_session_rows)
     return tuple(
-        stream_usage.SessionMetricsCheck(
+        check_factory(
             check.session_id,
             check.log_cost_usd,
             check.metric_cost_usd,
@@ -600,15 +475,14 @@ def _shown_checks_of(
             log_cost_invalid=invalid_log.get(check.session_id, 0),
             metric_cost_invalid=invalid_metric_values.get(check.session_id, 0),
         )
-        for check in stream_usage.metrics_check(whole_session_rows, metric_points)
+        for check in check_metrics(whole_session_rows, metric_points)
         if check.session_id in shown_sessions
     )
 
 
-# ── The metrics file ─────────────────────────────────────────────────────────
-
-
-def _without_structured_session(raw_line: str) -> tuple[str, bool]:
+def _without_structured_session(
+    raw_line: str, *, bindings: _bindings.ReaderBindings
+) -> tuple[str, bool]:
     """`raw_line`, one `metrics.jsonl` line, without the `session.id` of each cost data point whose
     effective value (the last entry of the key, as `_flatten_attributes` reads it) is a list or an
     object, and whether any was removed. Every entry of the key goes, so an earlier duplicate cannot
@@ -622,7 +496,7 @@ def _without_structured_session(raw_line: str) -> tuple[str, bool]:
     body = outer.get("body") if isinstance(outer, dict) else None
     if not isinstance(body, dict) or not body:
         return raw_line, False
-    points = stream_usage._cost_datapoints(body)
+    points = bindings.records._cost_datapoints(body)
     if points is None:
         return raw_line, False
     removed = False
@@ -630,7 +504,7 @@ def _without_structured_session(raw_line: str) -> tuple[str, bool]:
         attributes = point.get("attributes")
         if not isinstance(attributes, list):
             continue
-        effective = stream_usage._flatten_attributes(attributes).get(_SESSION_ID_KEY)
+        effective = bindings.records._flatten_attributes(attributes).get(_SESSION_ID_KEY)
         if isinstance(effective, (list, dict)):
             point["attributes"] = [
                 attribute
@@ -647,6 +521,7 @@ class _MetricFold:
     One fold is one file's read, and is dropped with it when the read fails."""
 
     __slots__ = (
+        "_bindings",
         "skipped",
         "invalid_cost_values_by_session",
         "_cost_by_session",
@@ -656,7 +531,10 @@ class _MetricFold:
         "session_removed",
     )
 
-    def __init__(self, omit_structured_session: bool = False) -> None:
+    def __init__(
+        self, omit_structured_session: bool = False, *, bindings: _bindings.ReaderBindings
+    ) -> None:
+        self._bindings = bindings
         self.skipped = 0
         self.invalid_cost_values_by_session: dict[str, int] = {}
         self._cost_by_session: dict[Any, float] = {}
@@ -673,9 +551,9 @@ class _MetricFold:
             return
         removed = False
         if self._omit_structured_session:
-            raw_line, removed = _without_structured_session(raw_line)
+            raw_line, removed = _without_structured_session(raw_line, bindings=self._bindings)
         try:
-            parsed = stream_usage._parse_metric_lines([raw_line])
+            parsed = self._bindings.records._parse_metric_lines([raw_line])
         except Exception as failure:  # raised where the whole file's parse would raise
             self._parse.hold(failure)
             return
@@ -688,7 +566,7 @@ class _MetricFold:
         for point in parsed.lines.points:
             self._add_point(point)
 
-    def _add_point(self, point: stream_usage.MetricPoint) -> None:
+    def _add_point(self, point: _bindings.MetricPoint) -> None:
         session_id = point.attrs.get("session.id")
         if session_id is None or self._sessions.failure is not None:
             return
@@ -701,12 +579,12 @@ class _MetricFold:
     def release_parse(self) -> None:
         self._parse.release()
 
-    def cost_points(self) -> tuple[stream_usage.MetricPoint, ...]:
+    def cost_points(self) -> tuple[_bindings.MetricPoint, ...]:
         """One point for each session holding its summed deltas: `metrics_check` adds a session's
         points to `0.0`, so a point that carries the finished sum gives it the same figure."""
         self._sessions.release()
         return tuple(
-            stream_usage.MetricPoint(attrs={"session.id": session_id}, value=total)
+            self._bindings.values.MetricPoint(attrs={"session.id": session_id}, value=total)
             for session_id, total in self._cost_by_session.items()
         )
 
@@ -721,9 +599,10 @@ class _MetricLineCount:
     holds one counter. A line too deeply nested for the JSON reader counts as unreadable here,
     where the report's own parse would stop on it: this read states a count and must not stop."""
 
-    __slots__ = ("skipped",)
+    __slots__ = ("_bindings", "skipped")
 
-    def __init__(self) -> None:
+    def __init__(self, *, bindings: _bindings.ReaderBindings) -> None:
+        self._bindings = bindings
         self.skipped = 0
 
     def add_line(self, raw_line: str) -> None:
@@ -736,7 +615,11 @@ class _MetricLineCount:
             self.skipped += 1
             return
         body = outer.get("body") if isinstance(outer, dict) else None
-        if not isinstance(body, dict) or not body or stream_usage._cost_datapoints(body) is None:
+        if (
+            not isinstance(body, dict)
+            or not body
+            or self._bindings.records._cost_datapoints(body) is None
+        ):
             self.skipped += 1
 
 
@@ -758,8 +641,10 @@ class _ReportFold:
         where: tuple[tuple[str, str], ...],
         comparison: tuple[str, str, str] | None,
         excluded_sessions: frozenset = frozenset(),
-        project: Callable[[stream_usage.LogRecord], stream_usage.LogRecord] | None = None,
+        project: Callable[[_bindings.LogRecord], _bindings.LogRecord] | None = None,
+        bindings: _bindings.ReaderBindings,
     ) -> None:
+        self._bindings = bindings
         self._prefix = prefix
         self._where = where
         self._comparison = comparison
@@ -771,18 +656,20 @@ class _ReportFold:
         self._excluded = excluded_sessions
         self._skipped = 0
         self._parse = _Held()
-        self._selected = _RowTable(prefix)
+        self._selected = _RowTable(prefix, bindings=bindings)
         # Without a filter or a prefix the whole-session rows are the shown rows: one table.
-        self._whole = self._selected if not where and prefix is None else _RowTable(None)
-        self._completed = _SubagentTable()
-        self._sides = (_CompareSide(), _CompareSide())
-        self._shown: tuple[stream_usage.AgentRow, ...] | None = None
+        self._whole = (
+            self._selected if not where and prefix is None else _RowTable(None, bindings=bindings)
+        )
+        self._completed = _SubagentTable(bindings=bindings)
+        self._sides = (_CompareSide(bindings=bindings), _CompareSide(bindings=bindings))
+        self._shown: tuple[_bindings.AgentRow, ...] | None = None
 
     def add_line(self, raw_line: str) -> None:
         if self._parse.failure is not None:
             return
         try:
-            parsed = stream_usage.read_log_lines([raw_line])
+            parsed = self._bindings.records.read_log_lines([raw_line])
         except Exception as failure:  # raised where the whole file's parse would raise
             self._parse.hold(failure)
             return
@@ -795,38 +682,40 @@ class _ReportFold:
         """The unreadable lines of the whole source, whatever the options excluded or filtered."""
         return self._skipped
 
-    def _is_excluded(self, record: stream_usage.LogRecord) -> bool:
+    def _is_excluded(self, record: _bindings.LogRecord) -> bool:
         """Whether `record` is a request of an excluded session. The key is the record's own
         `session.id`, `None` when it carries none, exactly as the unprefixed row key begins; a key
         that cannot be hashed is no session's and is kept, to fail where it fails without this."""
-        if not self._excluded or not stream_usage.api_request_records((record,)):
+        if not self._excluded or not self._bindings.records.api_request_records((record,)):
             return False
         try:
             return record.record_attrs.get(_SESSION_ID_KEY) in self._excluded
         except TypeError:
             return False
 
-    def _add_record(self, record: stream_usage.LogRecord) -> None:
+    def _add_record(self, record: _bindings.LogRecord) -> None:
         if self._is_excluded(record):
             return
-        if stream_usage.api_request_records((record,), self._where, prefix=self._prefix):
+        if self._bindings.records.api_request_records((record,), self._where, prefix=self._prefix):
             self._selected.add(record)
             if self._comparison is not None:
                 attr, *values = self._comparison
-                shown = str(stream_usage._report_value(record, attr, self._prefix))
+                shown = str(self._bindings.records._report_value(record, attr, self._prefix))
                 for side, value in zip(self._sides, values):
                     if shown == value:
                         side.add(record, self._prefix)
-        if self._whole is not self._selected and stream_usage.api_request_records((record,)):
+        if self._whole is not self._selected and self._bindings.records.api_request_records(
+            (record,)
+        ):
             self._whole.add(record)
-        if stream_usage.subagent_records((record,)):
+        if self._bindings.records.subagent_records((record,)):
             self._completed.add(record)
 
-    def ranked_rows(self) -> tuple[stream_usage.AgentRow, ...]:
+    def ranked_rows(self) -> tuple[_bindings.AgentRow, ...]:
         """The report's rows, highest cost first: what the logs alone settle, before any metric."""
         if self._shown is None:
             self._parse.release()
-            self._shown = stream_usage._by_cost(self._selected.rows())
+            self._shown = self._bindings.records._by_cost(self._selected.rows())
         return self._shown
 
     def numeric_agent_types(self) -> tuple:
@@ -842,10 +731,10 @@ class _ReportFold:
     def report(
         self,
         metrics: _MetricFold | None,
-        metrics_state: stream_usage.ReadState,
+        metrics_state: str,
         metrics_reason: str | None,
         totals_mode: TotalsMode | str = TotalsMode.STRICT,
-    ) -> stream_usage.StreamReport:
+    ) -> _bindings.StreamReport:
         """The finished report. `metrics` is the fold of a metrics file that was read, or `None`
         for one that was not (absent, or a failed read); `metrics_state` and `metrics_reason` are
         that read's outcome. `totals_mode` is how the `--compare` sides finish their sums
@@ -854,14 +743,19 @@ class _ReportFold:
         if metrics is not None:
             metrics.release_parse()
         checks = None
-        if metrics_state in (stream_usage.ReadState.READ, stream_usage.ReadState.NOTHING_RECEIVED):
+        if metrics_state in (
+            self._bindings.read.states.READ,
+            self._bindings.read.states.NOTHING_RECEIVED,
+        ):
             checks = self._checks(rows, metrics)
         compare_result = self._compare_result(totals_mode)
         completed = self._completed.rows()
         shown_completed = (
-            stream_usage._shown_sessions_only(completed, rows) if self._where else completed
+            self._bindings.records._shown_sessions_only(completed, rows)
+            if self._where
+            else completed
         )
-        return stream_usage.StreamReport(
+        return self._bindings.values.StreamReport(
             rows=rows,
             subagent_rows=shown_completed,
             metrics_check=checks,
@@ -871,13 +765,15 @@ class _ReportFold:
             subagents_filtered_out=bool(self._where and completed and not shown_completed),
             metrics_state=metrics_state,
             metrics_reason=(
-                metrics_reason if metrics_state in stream_usage._FAILED_METRICS_STATES else None
+                metrics_reason
+                if metrics_state in self._bindings.read._FAILED_METRICS_STATES
+                else None
             ),
         )
 
     def _checks(
-        self, shown_rows: tuple[stream_usage.AgentRow, ...], metrics: _MetricFold | None
-    ) -> tuple[stream_usage.SessionMetricsCheck, ...]:
+        self, shown_rows: tuple[_bindings.AgentRow, ...], metrics: _MetricFold | None
+    ) -> tuple[_bindings.SessionMetricsCheck, ...]:
         """The checks over the folded whole-session rows and metric sessions, by the one body the
         non-folded report also calls."""
         return _shown_checks_of(
@@ -885,9 +781,12 @@ class _ReportFold:
             () if metrics is None else metrics.cost_points(),
             {} if metrics is None else metrics.invalid_cost_values_by_session,
             {row.session_id for row in shown_rows},
+            invalid_costs=self._bindings.records._invalid_costs_by_session,
+            check_metrics=self._bindings.records.metrics_check,
+            check_factory=self._bindings.values.SessionMetricsCheck,
         )
 
-    def _compare_result(self, totals_mode: TotalsMode | str) -> stream_usage.CompareResult | None:
+    def _compare_result(self, totals_mode: TotalsMode | str) -> _bindings.CompareResult | None:
         if self._comparison is None:
             return None
         attr, a_value, b_value = self._comparison
@@ -897,10 +796,8 @@ class _ReportFold:
             b_value,
             self._sides[0].group(a_value, totals_mode=totals_mode),
             self._sides[1].group(b_value, totals_mode=totals_mode),
+            result_factory=self._bindings.values.CompareResult,
         )
-
-
-# ── One file, read once, published whole or not at all ───────────────────────
 
 
 @dataclass(frozen=True)
@@ -909,7 +806,7 @@ class _FoldOutcome:
     every line. A failed read carries the system's reason and no fold, so nothing the lines before
     the failure added can reach the report."""
 
-    state: stream_usage.ReadState
+    state: str
     fold: Any = None
     reason: str | None = None
     # The lines of the whole file that hold anything but white space, whatever the fold made of
@@ -917,7 +814,14 @@ class _FoldOutcome:
     source_lines: int = 0
 
 
-def _fold_outcome(files: stream_usage.Files, path: Any, new_fold: Any) -> _FoldOutcome:
+def _fold_outcome(
+    files: _bindings.Files,
+    path: Any,
+    new_fold: Any,
+    *,
+    read_state: str,
+    failed_read_state: Callable[[Any], str],
+) -> _FoldOutcome:
     """Read `path` once, feeding each of its lines to a fresh fold from `new_fold()`, and publish
     that fold only when the file was read to its end and closed without an error.
 
@@ -930,7 +834,7 @@ def _fold_outcome(files: stream_usage.Files, path: Any, new_fold: Any) -> _FoldO
     try:
         handle = path.open("rb")
     except OSError as failure:
-        return _failed(files, path, failure)
+        return _failed(files, path, failure, failed_read_state=failed_read_state)
     failure: OSError | None = None
     source_lines = 0
     try:
@@ -945,18 +849,17 @@ def _fold_outcome(files: stream_usage.Files, path: Any, new_fold: Any) -> _FoldO
         except OSError as close_failure:
             failure = failure or close_failure
     if failure is not None:
-        return _failed(files, path, failure)
-    return _FoldOutcome(state=stream_usage.ReadState.READ, fold=fold, source_lines=source_lines)
+        return _failed(files, path, failure, failed_read_state=failed_read_state)
+    return _FoldOutcome(state=read_state, fold=fold, source_lines=source_lines)
 
 
-def _failed(files: stream_usage.Files, path: Any, failure: OSError) -> _FoldOutcome:
+def _failed(
+    files: _bindings.Files, path: Any, failure: OSError, *, failed_read_state: Callable[[Any], str]
+) -> _FoldOutcome:
     return _FoldOutcome(
-        state=stream_usage._failed_read_state(files._presence(path)),
+        state=failed_read_state(files._presence(path)),
         reason=failure.strerror or str(failure),
     )
-
-
-# ── The asked sessions' rows, validated before any session is offered ───────
 
 
 class _ModelCheck:
@@ -975,7 +878,7 @@ class _ModelCheck:
         self._failure: TypeError | None = None
         self.all_text = True  # the text report joins the models, which needs every one to be text
 
-    def add(self, record: stream_usage.LogRecord) -> None:
+    def add(self, record: _bindings.LogRecord) -> None:
         model = record.record_attrs.get("model")
         if model is None or self._failure is not None:
             return
@@ -1003,7 +906,6 @@ class _ModelCheck:
         return self._failure is not None
 
 
-_COST_INDEX = stream_usage.SUMMED_FIELDS.index("cost_usd")
 # The session the lookup files a record under when its own `session.id` was read past: `agents`
 # counts such a record under no session, so it is no session's, and its row in the other sessions'
 # store stays its own. The shared group takes it in as `agents` does, under the key `None`.
@@ -1025,6 +927,7 @@ class _RowCheck:
     row's models can be held and sorted, and what the cost lookup needs of the finished row."""
 
     __slots__ = (
+        "_bindings",
         "session_id",
         "session",
         "session_ids",
@@ -1034,7 +937,8 @@ class _RowCheck:
         "_models",
     )
 
-    def __init__(self) -> None:
+    def __init__(self, *, bindings: _bindings.ReaderBindings) -> None:
+        self._bindings = bindings.rows
         self.session_id: str | None = None
         # The session as every record of the row has it, the key's first part.
         self.session: Any = None
@@ -1042,14 +946,14 @@ class _RowCheck:
         # keys equal in Python (`1`, `1.0` and `True`) are one row, which `agents` builds as one.
         self.session_ids: tuple[str, ...] = ()
         self._keyed_by_session = False
-        self._totals = tuple(_Total() for _ in stream_usage.SUMMED_FIELDS)
+        self._totals = tuple(_Total() for _ in bindings.rows.fields)
         self._oversized = 0  # a bit for each figure that met a value too large for a float
         self._models = _ModelCheck()
 
-    def add(self, record: stream_usage.LogRecord) -> None:
+    def add(self, record: _bindings.LogRecord) -> None:
         attrs = record.record_attrs
         if self.session_id is None:
-            self.session_id = str(stream_usage._attr(record, _SESSION_ID_KEY))
+            self.session_id = str(self._bindings.attr(record, _SESSION_ID_KEY))
             # Every record of a row shares its key, whose first part is this attribute.
             self.session = attrs.get(_SESSION_ID_KEY)
             self._keyed_by_session = self.session not in (None, _SESSION_READ_PAST)
@@ -1057,9 +961,9 @@ class _RowCheck:
                 self.session_ids = (self.session_id,)
         elif self._keyed_by_session and type(attrs.get(_SESSION_ID_KEY)) is not str:
             # A later record whose key is equal to the row's in Python and is not the same text.
-            self._note_session(str(stream_usage._attr(record, _SESSION_ID_KEY)))
-        for index, (total, name) in enumerate(zip(self._totals, stream_usage.SUMMED_FIELDS)):
-            number = stream_usage.as_number(attrs.get(name))
+            self._note_session(str(self._bindings.attr(record, _SESSION_ID_KEY)))
+        for index, (total, name) in enumerate(zip(self._totals, self._bindings.fields)):
+            number = self._bindings.as_number(attrs.get(name))
             if not _fits_a_float(number):
                 self._oversized |= 1 << index
             total.add(number)
@@ -1089,7 +993,7 @@ class _RowCheck:
         for index, total in enumerate(self._totals):
             if self._oversized & (1 << index):
                 continue
-            if index == _COST_INDEX:
+            if index == self._bindings.fields.index("cost_usd"):
                 if _cannot_be_added(total):
                     return True
                 continue
@@ -1113,7 +1017,7 @@ class _RowCheck:
 
     def cost(self) -> int | float:
         """The row's `cost_usd`, as `agents` builds it; valid once the row has validated."""
-        return self._totals[_COST_INDEX].result()
+        return self._totals[self._bindings.fields.index("cost_usd")].result()
 
     def prints_alone(self) -> bool:
         """Whether `agents` prints this row standing on a stream of its own: its models are text,
@@ -1159,8 +1063,14 @@ class _ScratchRowChecks:
     `validate` writes the working set back and reads the rows one at a time."""
 
     def __init__(
-        self, directory: Path, file_name: str = _ROWS_FILE, new_check: Callable[[], Any] = _RowCheck
+        self,
+        directory: Path,
+        file_name: str = _ROWS_FILE,
+        *,
+        new_check: Callable[[], Any],
+        bindings: _bindings.ReaderBindings,
     ) -> None:
+        self._bindings = bindings
         self._directory = directory
         self._file_name = file_name  # the database in the scratch directory
         self._new_check = new_check  # what a key's first record meets: a row's check by default
@@ -1554,7 +1464,9 @@ class _SessionRowFold:
         shared_rows: Any,
         costs: _CostOrder,
         reading_past: bool,
+        bindings: _bindings.ReaderBindings,
     ) -> None:
+        self._bindings = bindings
         self._asked = asked
         self._asked_set = frozenset(asked)
         self._reading_past = reading_past
@@ -1589,7 +1501,7 @@ class _SessionRowFold:
         if self._held.failure is not None:
             return
         try:
-            for record in stream_usage.read_log_lines([raw_line]).records:
+            for record in self._bindings.records.read_log_lines([raw_line]).records:
                 self._add_record(record)
         except Exception as failure:  # raised where `agents` would raise
             self._held.hold(failure)
@@ -1613,10 +1525,14 @@ class _SessionRowFold:
         if failure is not None and not isinstance(failure, _FAILURES_OF_THE_DATA):
             raise failure
 
-    def _read(self, record: stream_usage.LogRecord) -> stream_usage.LogRecord:
-        return _without_structured_values(record) if self._reading_past else record
+    def _read(self, record: _bindings.LogRecord) -> _bindings.LogRecord:
+        return (
+            _without_structured_values(record, bindings=self._bindings)
+            if self._reading_past
+            else record
+        )
 
-    def _read_unasked(self, record: stream_usage.LogRecord) -> stream_usage.LogRecord:
+    def _read_unasked(self, record: _bindings.LogRecord) -> _bindings.LogRecord:
         read = self._read(record)
         if read is record or _SESSION_ID_KEY in read.record_attrs:
             return read
@@ -1625,22 +1541,22 @@ class _SessionRowFold:
         attrs = {**read.record_attrs, _SESSION_ID_KEY: _SESSION_READ_PAST}
         return replace(read, record_attrs=attrs)
 
-    def _add_record(self, record: stream_usage.LogRecord) -> None:
+    def _add_record(self, record: _bindings.LogRecord) -> None:
         if self._reading_past and isinstance(
             record.record_attrs.get(_SESSION_ID_KEY), (int, float)
         ):
             self._add_numeric_session_record(record)
-        shown = stream_usage._attr(record, _SESSION_ID_KEY)
+        shown = self._bindings.records._attr(record, _SESSION_ID_KEY)
         session_id = None if shown is None else str(shown)
         if session_id not in self._asked_set:
             self._add_unasked_record(self._read_unasked(record))
             return
         where = ((_SESSION_ID_KEY, session_id),)
         record = self._read(record)
-        if not stream_usage.api_request_records((record,), where, prefix=None):
+        if not self._bindings.records.api_request_records((record,), where, prefix=None):
             return
         self._matched.add(session_id)
-        key = _row_key(record, None)
+        key = _row_key(record, None, label_attrs=self._bindings.records._label_attrs)
         self._rows.add(key, record)
         # The same record again, under its effective session: a stream that names its sessions on
         # the resource gives their records one row key, and the cost each session is judged on is
@@ -1648,28 +1564,28 @@ class _SessionRowFold:
         self._session_rows.add((session_id, key), record)
         self._add_to_the_shared_group(record, key, session_id)
 
-    def _add_numeric_session_record(self, record: stream_usage.LogRecord) -> None:
+    def _add_numeric_session_record(self, record: _bindings.LogRecord) -> None:
         """Keep a record of a session named by a number, asked or not, in rows of its own: `1`,
         `1.0` and `True` are one session to `agents` whichever of them was asked about."""
         self._numeric_session = True
         read = self._read(record)
-        if not stream_usage.api_request_records((read,)):
+        if not self._bindings.records.api_request_records((read,)):
             return
         try:
-            key = _row_key(read, None)
+            key = _row_key(read, None, label_attrs=self._bindings.records._label_attrs)
             hash(key)
         except TypeError:  # noted where the record is kept
             return
         self._numeric_rows.add(key, read)
 
-    def _add_unasked_record(self, record: stream_usage.LogRecord) -> None:
+    def _add_unasked_record(self, record: _bindings.LogRecord) -> None:
         """Keep an `api_request` record of a session not asked for, in the other sessions' rows. A
         row key `agents` cannot build is noted and not kept: it stops `agents` for every session,
         but it is not a failure of the models."""
-        if not stream_usage.api_request_records((record,)):
+        if not self._bindings.records.api_request_records((record,)):
             return
         try:
-            key = _row_key(record, None)
+            key = _row_key(record, None, label_attrs=self._bindings.records._label_attrs)
             hash(key)
         except TypeError:  # a key part that cannot be hashed or sorted
             self._other_key_failed = True
@@ -1678,7 +1594,7 @@ class _SessionRowFold:
         self._add_to_the_shared_group(record, key, None)
 
     def _add_to_the_shared_group(
-        self, record: stream_usage.LogRecord, key: tuple, asked_id: str | None
+        self, record: _bindings.LogRecord, key: tuple, asked_id: str | None
     ) -> None:
         """Keep an accepted `api_request` record in the shared group's complete rows when it names
         no session on the record itself, whichever resource names one and whether or not it is
@@ -1958,25 +1874,62 @@ def _close_all(*stores: Any) -> None:
 
 
 def _scratch_fold(
-    asked: tuple[str, ...], scratch: Path, *, reading_past: bool, prefix: str
+    asked: tuple[str, ...],
+    scratch: Path,
+    *,
+    reading_past: bool,
+    prefix: str,
+    bindings: _bindings.ReaderBindings,
 ) -> _SessionRowFold:
     """A fold over stores of its own in the scratch directory, their files named with `prefix`."""
     return _SessionRowFold(
         asked,
-        rows=_ScratchRowChecks(scratch, f"{prefix}{_ROWS_FILE}"),
-        others=_ScratchRowChecks(scratch, f"{prefix}{_OTHER_ROWS_FILE}"),
-        session_rows=_ScratchRowChecks(scratch, f"{prefix}{_SESSION_ROWS_FILE}"),
-        verdicts=_ScratchRowChecks(scratch, f"{prefix}{_VERDICTS_FILE}", _SessionVerdict),
-        numeric_rows=_ScratchRowChecks(scratch, f"{prefix}{_NUMERIC_ROWS_FILE}"),
+        rows=_ScratchRowChecks(
+            scratch,
+            f"{prefix}{_ROWS_FILE}",
+            new_check=partial(_RowCheck, bindings=bindings),
+            bindings=bindings,
+        ),
+        others=_ScratchRowChecks(
+            scratch,
+            f"{prefix}{_OTHER_ROWS_FILE}",
+            new_check=partial(_RowCheck, bindings=bindings),
+            bindings=bindings,
+        ),
+        session_rows=_ScratchRowChecks(
+            scratch,
+            f"{prefix}{_SESSION_ROWS_FILE}",
+            new_check=partial(_RowCheck, bindings=bindings),
+            bindings=bindings,
+        ),
+        verdicts=_ScratchRowChecks(
+            scratch, f"{prefix}{_VERDICTS_FILE}", new_check=_SessionVerdict, bindings=bindings
+        ),
+        numeric_rows=_ScratchRowChecks(
+            scratch,
+            f"{prefix}{_NUMERIC_ROWS_FILE}",
+            new_check=partial(_RowCheck, bindings=bindings),
+            bindings=bindings,
+        ),
         shared_rows=(
-            _ScratchRowChecks(scratch, f"{prefix}{_SHARED_ROWS_FILE}") if reading_past else None
+            _ScratchRowChecks(
+                scratch,
+                f"{prefix}{_SHARED_ROWS_FILE}",
+                new_check=partial(_RowCheck, bindings=bindings),
+                bindings=bindings,
+            )
+            if reading_past
+            else None
         ),
         costs=_CostOrder(scratch, asked, f"{prefix}{_COSTS_FILE}"),
         reading_past=reading_past,
+        bindings=bindings,
     )
 
 
-def _agent_session_matches(session_ids: Any, reader: stream_usage.Reader) -> tuple[str, ...]:
+def _agent_session_matches(
+    session_ids: Any, reader: _bindings.Reader, *, bindings: _bindings.ReaderBindings
+) -> tuple[str, ...]:
     """`stream_usage.agent_session_matches`: the asked ids `agents --where session.id=` would show
     a row for, in the order first asked, `()` for no ids (before any file or scratch is touched) and
     for a stream that was not read. The rows' state lives in a scratch directory the port hands out
@@ -1994,75 +1947,69 @@ def _agent_session_matches(session_ids: Any, reader: stream_usage.Reader) -> tup
     with files.temporary_directory() as scratch:
         directory = Path(scratch)
         fold = _PointerFold(
-            _scratch_fold(asked, directory, reading_past=True, prefix=""),
-            _scratch_fold(asked, directory, reading_past=False, prefix="before_"),
+            _scratch_fold(asked, directory, reading_past=True, prefix="", bindings=bindings),
+            _scratch_fold(
+                asked, directory, reading_past=False, prefix="before_", bindings=bindings
+            ),
         )
         try:
-            logs = files.fold_outcome(reader.directory / stream_usage.LOGS_FILE, lambda: fold)
-            matches = () if logs.state is not stream_usage.ReadState.READ else logs.fold.matches()
+            logs = files.fold_outcome(reader.directory / bindings.read.LOGS_FILE, lambda: fold)
+            matches = () if logs.state is not bindings.read.states.READ else logs.fold.matches()
         finally:
             fold.close()
     return matches
 
 
-# ── The legacy read, kept whole for the callers that want the lines in hand ──
-
-
-def _legacy_read_outcome(files: stream_usage.Files, path: Any) -> stream_usage.ReadOutcome:
+def _legacy_read_outcome(
+    files: _bindings.Files,
+    path: Any,
+    *,
+    read_state: str,
+    failed_read_state: Callable[[Any], str],
+    outcome_factory: Callable[..., _bindings.ReadOutcome],
+) -> _bindings.ReadOutcome:
     """`Files.read_outcome`: the whole file read at once and divided into a tuple of lines. Kept for
     the callers that hold the lines (the transcript lookup, a hand-written port's own shape); the
     reports do not read this way."""
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError as failure:
-        return stream_usage.ReadOutcome(
-            state=stream_usage._failed_read_state(files._presence(path)),
+        return outcome_factory(
+            state=failed_read_state(files._presence(path)),
             reason=failure.strerror or str(failure),
         )
-    return stream_usage.ReadOutcome(
-        state=stream_usage.ReadState.READ, lines=tuple(text.splitlines())
-    )
+    return outcome_factory(state=read_state, lines=tuple(text.splitlines()))
 
 
-# ── The report, read through whichever port the reader holds ─────────────────
-
-
-def _is_default_port(files: Any) -> bool:
+def _is_default_port(files: Any, *, bindings: _bindings.ReaderBindings) -> bool:
     """Whether `files` is the unmodified concrete `Files`: exactly that class, no `read_outcome` set
     on the instance, and the class's own `read_outcome` still the one `stream_usage` defines. A
     hand-written port, a subclass and a patched method each answer `False`, and are called through
     `read_outcome` as before. The method is judged by where it was defined and not by its presence,
     which an inherited override would satisfy too."""
-    if type(files) is not stream_usage.Files or "read_outcome" in vars(files):
-        return False
-    # Judged by the code the method runs, not by its `__module__` and `__qualname__`: a wrapper
-    # made with `functools.wraps` copies both, and would be read past as if it were the original.
-    code = getattr(vars(stream_usage.Files).get("read_outcome"), "__code__", None)
-    return (
-        code is not None
-        and code.co_qualname == "Files.read_outcome"
-        and code.co_filename == stream_usage.__file__
-    )
+    return bindings.read.is_default_port(files)
 
 
-def _fold_of_outcome(outcome: stream_usage.ReadOutcome, new_fold: Any) -> _FoldOutcome:
+def _fold_of_outcome(
+    outcome: _bindings.ReadOutcome, new_fold: Any, *, bindings: _bindings.ReaderBindings
+) -> _FoldOutcome:
     """A port's tuple-valued answer folded the way a file is: its lines into a fresh fold when it
     read, and its failed state and reason otherwise."""
-    if outcome.state is not stream_usage.ReadState.READ:
+    if outcome.state is not bindings.read.states.READ:
         return _FoldOutcome(state=outcome.state, reason=outcome.reason)
     fold = new_fold()
     source_lines = 0
     for line in outcome.lines:
         fold.add_line(line)
         source_lines += bool(line.strip())
-    return _FoldOutcome(state=stream_usage.ReadState.READ, fold=fold, source_lines=source_lines)
+    return _FoldOutcome(state=bindings.read.states.READ, fold=fold, source_lines=source_lines)
 
 
-def _reading_through(files: Any) -> Any:
+def _reading_through(files: Any, *, bindings: _bindings.ReaderBindings) -> Any:
     """The read of one stream file `files` offers, as a function of the file's path and the fold it
     feeds: a default port a line at a time, any other port once per file through `read_outcome`. The
     one dispatch behind `_read_report` and the `agents` attempt."""
-    if _is_default_port(files):
+    if _is_default_port(files, bindings=bindings):
 
         def read(path: Any, new_fold: Any) -> _FoldOutcome:
             return files._fold_outcome(path, new_fold)
@@ -2070,37 +2017,36 @@ def _reading_through(files: Any) -> Any:
     else:
 
         def read(path: Any, new_fold: Any) -> _FoldOutcome:
-            return _fold_of_outcome(files.read_outcome(path), new_fold)
+            return _fold_of_outcome(files.read_outcome(path), new_fold, bindings=bindings)
 
     return read
 
 
 def _read_report(
-    reader: stream_usage.Reader,
+    reader: _bindings.Reader,
     *,
     prefix: str | None,
     where: tuple[tuple[str, str], ...],
     comparison: tuple[str, str, str] | None,
-) -> stream_usage.ReportResult:
+    bindings: _bindings.ReaderBindings,
+) -> _bindings.ReportResult:
     """`read_report_result` after the prefix is validated: `logs.jsonl` read once and folded, its
     rows settled, then `metrics.jsonl` read once, only if the logs were. A default port is read a
     line at a time; any other port is asked once per file through `read_outcome`."""
-    read = _reading_through(reader.files)
+    read = _reading_through(reader.files, bindings=bindings)
     logs = read(
-        reader.directory / stream_usage.LOGS_FILE,
-        lambda: _ReportFold(prefix=prefix, where=where, comparison=comparison),
+        reader.directory / bindings.read.LOGS_FILE,
+        lambda: _ReportFold(prefix=prefix, where=where, comparison=comparison, bindings=bindings),
     )
-    if logs.state is not stream_usage.ReadState.READ:
-        return stream_usage.ReportResult(state=logs.state, reason=logs.reason)
+    if logs.state is not bindings.read.states.READ:
+        return bindings.values.ReportResult(state=logs.state, reason=logs.reason)
     logs.fold.ranked_rows()  # the logs alone settle the rows, before the metrics file is touched
 
-    metrics = read(reader.directory / stream_usage.METRICS_FILE, _MetricFold)
+    metrics = read(
+        reader.directory / bindings.read.METRICS_FILE, partial(_MetricFold, bindings=bindings)
+    )
     report = logs.fold.report(metrics.fold, metrics.state, metrics.reason)
-    return stream_usage.ReportResult(state=stream_usage.ReadState.READ, report=report)
-
-
-
-# ── Which models a command cannot use: the policy, the evidence and the projection ────────────────
+    return bindings.values.ReportResult(state=bindings.read.states.READ, report=report)
 
 
 class _ModelPolicy(str, Enum):
@@ -2137,12 +2083,15 @@ class _ModelEvidence:
     leaves such a session out ignores them. What is kept is a few flags for each row that holds a
     text or scalar model, never a line, a record or a model value."""
 
-    __slots__ = ("_rows", "_sessions", "_project")
+    __slots__ = ("_bindings", "_rows", "_sessions", "_project")
 
     def __init__(
         self,
-        project: Callable[[stream_usage.LogRecord], stream_usage.LogRecord] | None = None,
+        project: Callable[[_bindings.LogRecord], _bindings.LogRecord] | None = None,
+        *,
+        bindings: _bindings.ReaderBindings,
     ) -> None:
+        self._bindings = bindings
         self._rows: dict[tuple, int] = {}
         self._sessions: set[Any] = set()
         # What every record is read through first: the edited view, when the command asks for one.
@@ -2152,15 +2101,15 @@ class _ModelEvidence:
         """Best-effort: a line that does not parse adds no evidence. The report fold parses it
         again from the replay, and reports it there as it always has."""
         try:
-            records = stream_usage.read_log_lines([line]).records
+            records = self._bindings.records.read_log_lines([line]).records
         except Exception:  # raised again where the report folds the line, which reports it
             return
         for record in records:
             self._add_record(record if self._project is None else self._project(record))
 
-    def _add_record(self, record: stream_usage.LogRecord) -> None:
+    def _add_record(self, record: _bindings.LogRecord) -> None:
         attrs = record.record_attrs
-        if attrs.get("event.name") != stream_usage.EVENT_API_REQUEST:
+        if attrs.get("event.name") != self._bindings.records.EVENT_API_REQUEST:
             return
         model = attrs.get("model")
         if isinstance(model, str):
@@ -2170,7 +2119,7 @@ class _ModelEvidence:
         else:
             return
         try:
-            key = _row_key(record, None)
+            key = _row_key(record, None, label_attrs=self._bindings.records._label_attrs)
             seen |= self._rows.get(key, 0)
         except TypeError:  # a key part that cannot be hashed fails where the report fails
             return
@@ -2195,7 +2144,7 @@ class _ModelProjection:
     as received and as returned: the identities and nothing else, so what it holds is bounded by
     the sessions and never grows with the records or the size of a model."""
 
-    __slots__ = ("_policy", "_where", "_prefix", "_exception_sessions", "_named")
+    __slots__ = ("_bindings", "_policy", "_where", "_prefix", "_exception_sessions", "_named")
 
     def __init__(
         self,
@@ -2204,7 +2153,9 @@ class _ModelProjection:
         where: tuple[tuple[str, str], ...],
         prefix: str | None,
         exception_sessions: frozenset = frozenset(),
+        bindings: _bindings.ReaderBindings,
     ) -> None:
+        self._bindings = bindings
         checked = _checked_policy(policy)
         assert checked is not None, "a projection needs a policy"
         self._policy = checked
@@ -2213,20 +2164,18 @@ class _ModelProjection:
         self._exception_sessions = exception_sessions
         self._named: dict[Any, None] = {}  # the sessions, in the order each was first named
 
-    def __call__(self, record: stream_usage.LogRecord) -> stream_usage.LogRecord:
+    def __call__(self, record: _bindings.LogRecord) -> _bindings.LogRecord:
         attrs = record.record_attrs
-        if attrs.get("event.name") != stream_usage.EVENT_API_REQUEST:
+        if attrs.get("event.name") != self._bindings.records.EVENT_API_REQUEST:
             return record
         model = attrs.get("model")
         if model is None or isinstance(model, str):
             return record
         selected = bool(
-            stream_usage.api_request_records((record,), self._where, prefix=self._prefix)
+            self._bindings.records.api_request_records((record,), self._where, prefix=self._prefix)
         )
         if isinstance(model, _SCALAR_MODEL_TYPES) and not (
-            self._policy is _ModelPolicy.AGENTS_TEXT
-            and selected
-            and not self._is_exception(record)
+            self._policy is _ModelPolicy.AGENTS_TEXT and selected and not self._is_exception(record)
         ):
             return record  # a scalar is read past only in the text table, and on a selected record
         projected = replace(
@@ -2234,7 +2183,7 @@ class _ModelProjection:
         )
         # Named only for a request the report counts: a `--where` on the model selects the record
         # as received and not once its model is gone, so the report holds nothing of it.
-        if selected and stream_usage.api_request_records(
+        if selected and self._bindings.records.api_request_records(
             (projected,), self._where, prefix=self._prefix
         ):
             self._name(record)
@@ -2245,18 +2194,17 @@ class _ModelProjection:
         `None` for requests that carry none, in the order each was first named."""
         return tuple(self._named)
 
-    def _name(self, record: stream_usage.LogRecord) -> None:
+    def _name(self, record: _bindings.LogRecord) -> None:
         try:
             self._named.setdefault(record.record_attrs.get(_SESSION_ID_KEY), None)
         except TypeError:  # a session id that cannot be hashed fails where the report fails
             pass
 
-    def _is_exception(self, record: stream_usage.LogRecord) -> bool:
+    def _is_exception(self, record: _bindings.LogRecord) -> bool:
         try:
             return record.record_attrs.get(_SESSION_ID_KEY) in self._exception_sessions
         except TypeError:  # a session id that cannot be hashed is no session's
             return False
-
 
 
 # ── Which row keys a command cannot use: the edited record and what was removed ───────────────
@@ -2276,14 +2224,15 @@ class _RowKeyProjection:
     and nothing for each request, so what it holds is bounded by the sessions. Every pass over the
     stream records the same removals, so a repeated pass changes nothing."""
 
-    __slots__ = ("_removed",)
+    __slots__ = ("_bindings", "_removed")
 
-    def __init__(self) -> None:
+    def __init__(self, *, bindings: _bindings.ReaderBindings) -> None:
+        self._bindings = bindings
         self._removed: dict[Any, int] = {}  # effective session -> a bit for each key removed
 
-    def __call__(self, record: stream_usage.LogRecord) -> stream_usage.LogRecord:
+    def __call__(self, record: _bindings.LogRecord) -> _bindings.LogRecord:
         attrs = record.record_attrs
-        if attrs.get("event.name") != stream_usage.EVENT_API_REQUEST:
+        if attrs.get("event.name") != self._bindings.records.EVENT_API_REQUEST:
             return record
         structured = [key for key in _ROW_KEYS if isinstance(attrs.get(key), (list, dict))]
         if not structured:
@@ -2313,14 +2262,16 @@ class _RowKeyProjection:
 _STRUCTURED = (*_ROW_KEYS, "model")
 
 
-def _without_structured_values(record: stream_usage.LogRecord) -> stream_usage.LogRecord:
+def _without_structured_values(
+    record: _bindings.LogRecord, *, bindings: _bindings.ReaderBindings
+) -> _bindings.LogRecord:
     """An `api_request` record as `agents` reads it for the pointer lookup: without each of
     `_STRUCTURED` whose value is a list or an object. Those are read past, so a structured model
     contributes no model and a structured key no part of its row's key. Nothing is remembered
     about what was removed. A record with nothing to remove is returned as it is, otherwise a copy
     is, and the received record is never altered."""
     attrs = record.record_attrs
-    if attrs.get("event.name") != stream_usage.EVENT_API_REQUEST:
+    if attrs.get("event.name") != bindings.records.EVENT_API_REQUEST:
         return record
     structured = [key for key in _STRUCTURED if isinstance(attrs.get(key), (list, dict))]
     if not structured:
@@ -2328,9 +2279,6 @@ def _without_structured_values(record: stream_usage.LogRecord) -> stream_usage.L
     return replace(
         record, record_attrs={key: value for key, value in attrs.items() if key not in structured}
     )
-
-
-# ── Which labels a command cannot use: the edited record and what was removed ─────────────────
 
 
 class _LabelProjection:
@@ -2347,28 +2295,27 @@ class _LabelProjection:
     the report reads it, the distinct labels removed from a request the report counts: bounded by
     the sessions and the label names, never by the records or the size of a value."""
 
-    __slots__ = ("_prefix", "_named")
+    __slots__ = ("_bindings", "_prefix", "_named")
 
-    def __init__(self, prefix: str) -> None:
+    def __init__(self, prefix: str, *, bindings: _bindings.ReaderBindings) -> None:
+        self._bindings = bindings
         self._prefix = prefix
         self._named: dict[Any, set[str]] = {}  # effective session -> the labels removed there
 
-    def removed_from(self, record: stream_usage.LogRecord) -> tuple[str, ...]:
+    def removed_from(self, record: _bindings.LogRecord) -> tuple[str, ...]:
         """The labels of `record` the report would read as a list or an object."""
-        if record.record_attrs.get("event.name") != stream_usage.EVENT_API_REQUEST:
+        if record.record_attrs.get("event.name") != self._bindings.records.EVENT_API_REQUEST:
             return ()
         keys = {*record.record_attrs, *record.resource_attrs}
         return tuple(
             key
             for key in keys
             if isinstance(key, str)
-            and stream_usage._is_label(key, self._prefix)
-            and isinstance(stream_usage._attr(record, key), (list, dict))
+            and self._bindings.records._is_label(key, self._prefix)
+            and isinstance(self._bindings.records._attr(record, key), (list, dict))
         )
 
-    def without(
-        self, record: stream_usage.LogRecord, removed: tuple[str, ...]
-    ) -> stream_usage.LogRecord:
+    def without(self, record: _bindings.LogRecord, removed: tuple[str, ...]) -> _bindings.LogRecord:
         """`record` without the `removed` labels in either mapping: the record itself when none."""
         if not removed:
             return record
@@ -2378,7 +2325,7 @@ class _LabelProjection:
             resource_attrs={k: v for k, v in record.resource_attrs.items() if k not in removed},
         )
 
-    def __call__(self, record: stream_usage.LogRecord) -> stream_usage.LogRecord:
+    def __call__(self, record: _bindings.LogRecord) -> _bindings.LogRecord:
         return self.without(record, self.removed_from(record))
 
     def note(self, session: Any, removed: tuple[str, ...]) -> None:
@@ -2409,14 +2356,15 @@ class _SubagentKeyProjection:
     It also remembers which keys it removed, as one bit for each, whatever the request selection
     and however many records repeat the value."""
 
-    __slots__ = ("_removed",)
+    __slots__ = ("_bindings", "_removed")
 
-    def __init__(self) -> None:
+    def __init__(self, *, bindings: _bindings.ReaderBindings) -> None:
+        self._bindings = bindings
         self._removed = 0
 
-    def __call__(self, record: stream_usage.LogRecord) -> stream_usage.LogRecord:
+    def __call__(self, record: _bindings.LogRecord) -> _bindings.LogRecord:
         attrs = record.record_attrs
-        if attrs.get("event.name") != stream_usage.EVENT_SUBAGENT_COMPLETED:
+        if attrs.get("event.name") != self._bindings.records.EVENT_SUBAGENT_COMPLETED:
             return record
         structured = [key for key in _SUBAGENT_KEYS if isinstance(attrs.get(key), (list, dict))]
         if not structured:
@@ -2463,6 +2411,22 @@ class _ReplayWriter:
         self._handle.close()
 
 
+class _Replay:
+    """Store the source's logical lines for repeatable reads within one attempt."""
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+
+    def writer(self) -> _ReplayWriter:
+        return _ReplayWriter(self._path)
+
+    def lines(self) -> Iterator[str]:
+        with self._path.open("rb") as handle:
+            while header := handle.read(_FRAME_LENGTH_BYTES):
+                size = int.from_bytes(header, "big")
+                yield handle.read(size).decode("utf-8", "surrogatepass")
+
+
 class _CapturingFold:
     """A report fold that also writes each line it is given to the replay. A failure of the write is
     held and raised after the read, never raised into it: the read treats an `OSError` from a fold
@@ -2490,10 +2454,12 @@ class _CapturingFold:
 _NOT_READ_WITHOUT_REQUESTS = "not_read_without_requests"
 
 
-def _not_read(name: str, outcome: _FoldOutcome) -> dict[str, Any]:
+def _not_read(
+    name: str, outcome: _FoldOutcome, *, bindings: _bindings.ReaderBindings
+) -> dict[str, Any]:
     """The coverage entry for the file `name` whose read came to `outcome`: its state, and the
     system's reason, which an absent file has none of."""
-    absent = outcome.state is stream_usage.ReadState.NOTHING_RECEIVED
+    absent = outcome.state is bindings.read.states.NOTHING_RECEIVED
     return {
         "file": name,
         "state": outcome.state.value,
@@ -2512,29 +2478,35 @@ class _AgentsAttempt:
 
     def __init__(
         self,
-        reader: stream_usage.Reader,
-        scratch: Path,
+        reader: _bindings.Reader,
         *,
+        replay: _Replay,
         prefix: str | None,
         where: tuple[tuple[str, str], ...],
         comparison: tuple[str, str, str] | None,
         model_policy: _ModelPolicy | None = None,
         omit_structured_row_keys: bool = False,
         omit_structured_group_keys: bool = False,
+        bindings: _bindings.ReaderBindings,
     ) -> None:
-        self._reader: stream_usage.Reader | None = reader
-        self._replay_path = scratch / _REPLAY_FILE
+        self._bindings = bindings
+        self._reader: _bindings.Reader | None = reader
+        self._replay = replay
         self._prefix = prefix
         self._where = where
         self._comparison = comparison
         self._policy = model_policy
         # The edited view of a record, when the command opts in: it comes first in every pass.
-        self._row_keys = _RowKeyProjection() if omit_structured_row_keys else None
+        self._row_keys = _RowKeyProjection(bindings=bindings) if omit_structured_row_keys else None
         # The group keys a command also reads past: a label is only read when a prefix is chosen.
         self._labels = (
-            _LabelProjection(prefix) if omit_structured_group_keys and prefix is not None else None
+            _LabelProjection(prefix, bindings=bindings)
+            if omit_structured_group_keys and prefix is not None
+            else None
         )
-        self._subagent_keys = _SubagentKeyProjection() if omit_structured_group_keys else None
+        self._subagent_keys = (
+            _SubagentKeyProjection(bindings=bindings) if omit_structured_group_keys else None
+        )
         self._group_keys = omit_structured_group_keys
         self._projection: _ModelProjection | None = None
         self._models_not_used: tuple = ()
@@ -2552,13 +2524,15 @@ class _AgentsAttempt:
         reader = self._reader
         assert reader is not None, "the attempt is closed"
         self._source_unsettled = True
-        outcome = _reading_through(reader.files)(reader.directory / name, new_fold)
+        outcome = _reading_through(reader.files, bindings=self._bindings)(
+            reader.directory / name, new_fold
+        )
         self._source_unsettled = False
         return outcome
 
     def _logs_outcome(self) -> _FoldOutcome:
         if self._logs is None:
-            writer = _ReplayWriter(self._replay_path)
+            writer = self._replay.writer()
             capture: list[_CapturingFold] = []
 
             def new_fold() -> _CapturingFold:
@@ -2566,10 +2540,10 @@ class _AgentsAttempt:
                 return capture[0]
 
             try:
-                outcome = self._read(stream_usage.LOGS_FILE, new_fold)
+                outcome = self._read(self._bindings.read.LOGS_FILE, new_fold)
             finally:
                 writer.close()
-            if outcome.state is stream_usage.ReadState.READ:
+            if outcome.state is self._bindings.read.states.READ:
                 if capture[0].failure is not None:
                     raise capture[0].failure
                 outcome = _FoldOutcome(
@@ -2590,8 +2564,9 @@ class _AgentsAttempt:
                 where=self._where,
                 comparison=self._comparison,
                 project=self._view(),
+                bindings=self._bindings,
             )
-        return _ModelEvidence(project=self._editing_only())
+        return _ModelEvidence(project=self._editing_only(), bindings=self._bindings)
 
     def _report_fold_of(self, first_read: Any) -> _ReportFold:
         if self._policy is None:
@@ -2601,6 +2576,7 @@ class _AgentsAttempt:
             where=self._where,
             prefix=self._prefix,
             exception_sessions=first_read.exception_sessions(),
+            bindings=self._bindings,
         )
         return self._folded_replay()
 
@@ -2613,12 +2589,13 @@ class _AgentsAttempt:
             comparison=self._comparison,
             excluded_sessions=excluded,
             project=self._view(),
+            bindings=self._bindings,
         )
         for line in self.replay():
             fold.add_line(line)
         return fold
 
-    def _edit(self, record: stream_usage.LogRecord) -> tuple[stream_usage.LogRecord, tuple]:
+    def _edit(self, record: _bindings.LogRecord) -> tuple[_bindings.LogRecord, tuple]:
         """`record` through the edits the command opted in to, with the labels it removed. Which
         labels go is decided on the record as received; the row-key edit comes first so that it
         sees every key the record held, and the labels are taken out of its result."""
@@ -2634,14 +2611,14 @@ class _AgentsAttempt:
     def _editing(self) -> bool:
         return not (self._row_keys is None and self._labels is None and self._subagent_keys is None)
 
-    def _editing_only(self) -> Callable[[stream_usage.LogRecord], stream_usage.LogRecord] | None:
+    def _editing_only(self) -> Callable[[_bindings.LogRecord], _bindings.LogRecord] | None:
         """The edits alone, naming nothing: what the first read of a stream under a policy feeds,
         before the model view that decides which requests the report counts exists."""
         if not self._editing():
             return None
         return lambda record: self._edit(record)[0]
 
-    def _view(self) -> Callable[[stream_usage.LogRecord], stream_usage.LogRecord] | None:
+    def _view(self) -> Callable[[_bindings.LogRecord], _bindings.LogRecord] | None:
         """What every replayed record is read through: the edits first, then the model view, so
         the model rules see the identity the edited record has. A label is named from the record
         this returns, the one the report selects on. None when there is neither edit nor model
@@ -2650,7 +2627,7 @@ class _AgentsAttempt:
         if not self._editing():
             return models
 
-        def view(record: stream_usage.LogRecord) -> stream_usage.LogRecord:
+        def view(record: _bindings.LogRecord) -> _bindings.LogRecord:
             edited, removed = self._edit(record)
             counted = edited if models is None else models(edited)
             if removed:
@@ -2659,8 +2636,10 @@ class _AgentsAttempt:
 
         return view
 
-    def _name_labels(self, record: stream_usage.LogRecord, removed: tuple[str, ...]) -> None:
-        if not stream_usage.api_request_records((record,), self._where, prefix=self._prefix):
+    def _name_labels(self, record: _bindings.LogRecord, removed: tuple[str, ...]) -> None:
+        if not self._bindings.records.api_request_records(
+            (record,), self._where, prefix=self._prefix
+        ):
             return
         try:
             self._labels.note(record.record_attrs.get(_SESSION_ID_KEY), removed)
@@ -2672,9 +2651,9 @@ class _AgentsAttempt:
             omit = self._group_keys
 
             def new_fold() -> _MetricFold:
-                return _MetricFold(omit_structured_session=omit)
+                return _MetricFold(omit_structured_session=omit, bindings=self._bindings)
 
-            self._metrics = self._read(stream_usage.METRICS_FILE, new_fold)
+            self._metrics = self._read(self._bindings.read.METRICS_FILE, new_fold)
         return self._metrics
 
     def coverage(self) -> dict[str, Any] | None:
@@ -2693,33 +2672,40 @@ class _AgentsAttempt:
             return None
         read: list[tuple[int, int]] = []  # (non-blank lines, unreadable lines) of each file read
         not_read: dict[str, dict[str, Any]] = {}
-        if logs.state is stream_usage.ReadState.READ:
+        if logs.state is self._bindings.read.states.READ:
             read.append((logs.source_lines, logs.fold.skipped_lines))
             metrics = self.metrics()
-            if metrics.state is stream_usage.ReadState.READ:
+            if metrics.state is self._bindings.read.states.READ:
                 read.append((metrics.source_lines, metrics.fold.skipped))
             else:
-                not_read[stream_usage.METRICS_FILE] = _not_read(stream_usage.METRICS_FILE, metrics)
+                not_read[self._bindings.read.METRICS_FILE] = _not_read(
+                    self._bindings.read.METRICS_FILE, metrics, bindings=self._bindings
+                )
         else:
-            not_read[stream_usage.LOGS_FILE] = _not_read(stream_usage.LOGS_FILE, logs)
-            if logs.state is stream_usage.ReadState.NOTHING_RECEIVED:
-                not_read[stream_usage.METRICS_FILE] = self._metrics_left_unread()
+            not_read[self._bindings.read.LOGS_FILE] = _not_read(
+                self._bindings.read.LOGS_FILE, logs, bindings=self._bindings
+            )
+            if logs.state is self._bindings.read.states.NOTHING_RECEIVED:
+                not_read[self._bindings.read.METRICS_FILE] = self._metrics_left_unread()
             else:
                 if self._counted_metrics is None:
-                    self._counted_metrics = self._read(stream_usage.METRICS_FILE, _MetricLineCount)
+                    self._counted_metrics = self._read(
+                        self._bindings.read.METRICS_FILE,
+                        partial(_MetricLineCount, bindings=self._bindings),
+                    )
                 counted = self._counted_metrics
-                if counted.state is stream_usage.ReadState.READ:
+                if counted.state is self._bindings.read.states.READ:
                     read.append((counted.source_lines, counted.fold.skipped))
                 else:
-                    not_read[stream_usage.METRICS_FILE] = _not_read(
-                        stream_usage.METRICS_FILE, counted
+                    not_read[self._bindings.read.METRICS_FILE] = _not_read(
+                        self._bindings.read.METRICS_FILE, counted, bindings=self._bindings
                     )
         return {
             "files_read": len(read),
             "records_read": sum(lines - unreadable for lines, unreadable in read),
             "files_not_read": [
                 not_read[name]
-                for name in (stream_usage.LOGS_FILE, stream_usage.METRICS_FILE)
+                for name in (self._bindings.read.LOGS_FILE, self._bindings.read.METRICS_FILE)
                 if name in not_read
             ],
             "unreadable_records": sum(unreadable for _, unreadable in read),
@@ -2735,10 +2721,11 @@ class _AgentsAttempt:
             reader = self._reader
             is_missing = getattr(reader.files, "is_missing", None)
             self._metrics_missing = bool(
-                is_missing is not None and is_missing(reader.directory / stream_usage.METRICS_FILE)
+                is_missing is not None
+                and is_missing(reader.directory / self._bindings.read.METRICS_FILE)
             )
         state = "nothing_received" if self._metrics_missing else _NOT_READ_WITHOUT_REQUESTS
-        return {"file": stream_usage.METRICS_FILE, "state": state, "reason": None}
+        return {"file": self._bindings.read.METRICS_FILE, "state": state, "reason": None}
 
     @property
     def models_not_used(self) -> tuple:
@@ -2816,15 +2803,15 @@ class _AgentsAttempt:
 
     def original(
         self, *, totals_mode: TotalsMode | str = TotalsMode.STRICT
-    ) -> stream_usage.ReportResult:
+    ) -> _bindings.ReportResult:
         """`read_report_result`'s answer: the same steps in the same order as `_read_report`.
         `totals_mode` is how its `--compare` sides finish their sums; it can be asked again in
         another mode after a failure, and gives what a first call in that mode would, from the
         source read once and the metrics outcome already held."""
         _checked_mode(totals_mode)
         logs = self._logs_outcome()
-        if logs.state is not stream_usage.ReadState.READ:
-            return stream_usage.ReportResult(state=logs.state, reason=logs.reason)
+        if logs.state is not self._bindings.read.states.READ:
+            return self._bindings.values.ReportResult(state=logs.state, reason=logs.reason)
         logs.fold.ranked_rows()  # the logs alone settle the rows, before any metric is read
         metrics = self.metrics()
         report = logs.fold.report(
@@ -2834,7 +2821,9 @@ class _AgentsAttempt:
         self._agent_types = logs.fold.numeric_agent_types()
         self._agent_type_sessions = logs.fold.numeric_agent_type_sessions()
         self._reported = True
-        return stream_usage.ReportResult(state=stream_usage.ReadState.READ, report=report)
+        return self._bindings.values.ReportResult(
+            state=self._bindings.read.states.READ, report=report
+        )
 
     def recover(
         self, *, for_check: bool = False, totals_mode: TotalsMode | str = TotalsMode.STRICT
@@ -2848,7 +2837,7 @@ class _AgentsAttempt:
         finishes its `--compare` sides in `totals_mode`, as `original` does."""
         _checked_mode(totals_mode)
         logs = self._logs_outcome()
-        if logs.state is not stream_usage.ReadState.READ:
+        if logs.state is not self._bindings.read.states.READ:
             return None
         diagnosis = _diagnose(
             self.replay(),
@@ -2856,6 +2845,7 @@ class _AgentsAttempt:
             where=self._where,
             for_check=for_check,
             project=self._view(),
+            bindings=self._bindings,
         )
         if not diagnosis.excluded:
             return None
@@ -2863,7 +2853,9 @@ class _AgentsAttempt:
         fold.ranked_rows()  # the logs alone settle the rows, before any metric is read
         metrics = self.metrics()
         report = fold.report(metrics.fold, metrics.state, metrics.reason, totals_mode=totals_mode)
-        result = stream_usage.ReportResult(state=stream_usage.ReadState.READ, report=report)
+        result = self._bindings.values.ReportResult(
+            state=self._bindings.read.states.READ, report=report
+        )
         self._name_models_not_used(diagnosis.excluded)
         self._agent_types = fold.numeric_agent_types()
         self._agent_type_sessions = fold.numeric_agent_type_sessions()
@@ -2872,10 +2864,7 @@ class _AgentsAttempt:
 
     def replay(self) -> Iterator[str]:
         """Every logical line of the source read, in arrival order, exactly as it was given."""
-        with self._replay_path.open("rb") as handle:
-            while header := handle.read(_FRAME_LENGTH_BYTES):
-                size = int.from_bytes(header, "big")
-                yield handle.read(size).decode("utf-8", "surrogatepass")
+        yield from self._replay.lines()
 
     def close(self) -> None:
         """Let go of everything read: nothing report-sized outlives the attempt."""
@@ -2898,7 +2887,7 @@ class _AgentsAttempt:
 
 @contextmanager
 def _agents_read(
-    reader: stream_usage.Reader,
+    reader: _bindings.Reader,
     *,
     prefix: str | None,
     where: tuple[tuple[str, str], ...],
@@ -2906,6 +2895,7 @@ def _agents_read(
     model_policy: _ModelPolicy | str | None = None,
     omit_structured_row_keys: bool = False,
     omit_structured_group_keys: bool = False,
+    bindings: _bindings.ReaderBindings,
 ) -> Iterator[_AgentsAttempt]:
     """The attempt `agents` and `check` make at one stream. Its scratch storage comes from the
     reader's port and is removed when the `with` ends, on every exit; an error from that storage is
@@ -2922,21 +2912,19 @@ def _agents_read(
     with reader.files.temporary_directory() as scratch:
         attempt = _AgentsAttempt(
             reader,
-            Path(scratch),
+            replay=_Replay(Path(scratch) / _REPLAY_FILE),
             prefix=prefix,
             where=where,
             comparison=comparison,
             model_policy=policy,
             omit_structured_row_keys=omit_structured_row_keys,
             omit_structured_group_keys=omit_structured_group_keys,
+            bindings=bindings,
         )
         try:
             yield attempt
         finally:
             attempt.close()
-
-
-# ── Which sessions `agents` and `check` cannot put together ───────────────────────────────────────
 
 
 @dataclass(frozen=True)
@@ -2965,7 +2953,7 @@ class _Recovery:
     """What `recover` gives: the report rebuilt without the sessions that could not be put together,
     and the ones among them to name, for the command that asked."""
 
-    result: stream_usage.ReportResult
+    result: _bindings.ReportResult
     left_out: tuple[_LeftOut, ...]
 
 
@@ -3032,28 +3020,28 @@ class _RowEvidence:
     """What the diagnosis keeps of one unprefixed row: the six figures over all its records and over
     the ones the `--where` selects, its models, and the selected cost for the cross-row check."""
 
-    __slots__ = ("whole", "selected_figures", "models", "selected_count")
+    __slots__ = ("_bindings", "whole", "selected_figures", "models", "selected_count")
 
-    def __init__(self) -> None:
-        self.whole = tuple(_FigureEvidence(is_cost=name == "cost_usd") for name in _FIGURES)
+    def __init__(self, *, bindings: _bindings.ReaderBindings) -> None:
+        self._bindings = bindings
+        self.whole = tuple(
+            _FigureEvidence(is_cost=name == "cost_usd") for name in bindings.values.SUMMED_FIELDS
+        )
         self.selected_figures = tuple(
-            _FigureEvidence(is_cost=name == "cost_usd") for name in _FIGURES
+            _FigureEvidence(is_cost=name == "cost_usd") for name in bindings.values.SUMMED_FIELDS
         )
         self.models = _ModelKinds()
         self.selected_count = 0
 
-    def add(self, record: stream_usage.LogRecord, *, shown: bool) -> None:
+    def add(self, record: _bindings.LogRecord, *, shown: bool) -> None:
         attrs = record.record_attrs
         self.models.add(attrs.get("model"))
-        for index, name in enumerate(_FIGURES):
-            value = stream_usage.as_number(attrs.get(name))
+        for index, name in enumerate(self._bindings.values.SUMMED_FIELDS):
+            value = self._bindings.records.as_number(attrs.get(name))
             self.whole[index].add(value)
             if shown:
                 self.selected_figures[index].add(value)
         self.selected_count += shown
-
-
-_FIGURES = stream_usage.SUMMED_FIELDS
 
 
 class _CostSummary:
@@ -3072,7 +3060,8 @@ def _diagnose(
     prefix: str | None,
     where: tuple[tuple[str, str], ...],
     for_check: bool = False,
-    project: Callable[[stream_usage.LogRecord], stream_usage.LogRecord] | None = None,
+    project: Callable[[_bindings.LogRecord], _bindings.LogRecord] | None = None,
+    bindings: _bindings.ReaderBindings,
 ) -> _Diagnosis:
     """Diagnose the replayed `lines` against the rules for a session the command cannot put
     together. `for_check` selects `check`'s rules (`_check_diagnosis`), otherwise `agents`'s
@@ -3082,27 +3071,33 @@ def _diagnose(
     rows: dict[tuple, _RowEvidence] = {}
     for line in lines:
         try:
-            records = stream_usage.read_log_lines([line]).records
+            records = bindings.records.read_log_lines([line]).records
         except Exception:  # raised again by the rebuild, which is where it is reported
             continue
         for record in records:
             if project is not None:
                 record = project(record)
-            if not stream_usage.api_request_records((record,)):
+            if not bindings.records.api_request_records((record,)):
                 continue
             try:
-                key = _row_key(record, None)
+                key = _row_key(record, None, label_attrs=bindings.records._label_attrs)
                 evidence = rows.get(key)
                 if evidence is None:
-                    evidence = rows[key] = _RowEvidence()
+                    evidence = rows[key] = _RowEvidence(bindings=bindings)
             except TypeError:  # a key part that cannot be hashed
                 continue
-            shown = bool(stream_usage.api_request_records((record,), where, prefix=prefix))
+            shown = bool(bindings.records.api_request_records((record,), where, prefix=prefix))
             evidence.add(record, shown=shown)
-    return _check_diagnosis(rows) if for_check else _agents_diagnosis(rows)
+    return (
+        _check_diagnosis(rows, bindings=bindings)
+        if for_check
+        else _agents_diagnosis(rows, bindings=bindings)
+    )
 
 
-def _check_diagnosis(rows: dict[tuple, _RowEvidence]) -> _Diagnosis:
+def _check_diagnosis(
+    rows: dict[tuple, _RowEvidence], *, bindings: _bindings.ReaderBindings
+) -> _Diagnosis:
     """`check`'s sessions: a figure of one of a session's rows that cannot be added up, or models
     of one row that are text and not text together, in any row of the session. Costs are never
     added across rows, and every session found is named, `None` included."""
@@ -3119,21 +3114,23 @@ def _check_diagnosis(rows: dict[tuple, _RowEvidence]) -> _Diagnosis:
     left_out = tuple(
         _LeftOut(
             session_id=session_id,
-            figures_not_added_up=tuple(_FIGURES[index] for index in sorted(found)),
+            figures_not_added_up=tuple(
+                bindings.values.SUMMED_FIELDS[index] for index in sorted(found)
+            ),
             models_not_compared=session_id in models,
         )
         for session_id, found in failed.items()
         if found or session_id in models
     )
-    return _Diagnosis(
-        excluded=frozenset(item.session_id for item in left_out), left_out=left_out
-    )
+    return _Diagnosis(excluded=frozenset(item.session_id for item in left_out), left_out=left_out)
 
 
-def _agents_diagnosis(rows: dict[tuple, _RowEvidence]) -> _Diagnosis:
+def _agents_diagnosis(
+    rows: dict[tuple, _RowEvidence], *, bindings: _bindings.ReaderBindings
+) -> _Diagnosis:
     """`agents`'s sessions: a figure of one of its rows that cannot be added up, the same figure's
     cost over its shown rows, or models of one row that are text and not text together."""
-    cost_index = _FIGURES.index("cost_usd")
+    cost_index = bindings.values.SUMMED_FIELDS.index("cost_usd")
     failed: dict[Any, set[int]] = {}
     models: set[Any] = set()
     selected: set[Any] = set()
@@ -3142,7 +3139,7 @@ def _agents_diagnosis(rows: dict[tuple, _RowEvidence]) -> _Diagnosis:
     for key, evidence in rows.items():
         session_id = key[0]
         found = failed.setdefault(session_id, set())
-        for index in range(len(_FIGURES)):
+        for index in range(len(bindings.values.SUMMED_FIELDS)):
             whole, chosen = evidence.whole[index], evidence.selected_figures[index]
             if whole.cannot_be_added() or chosen.cannot_be_added():
                 found.add(index)
@@ -3157,7 +3154,7 @@ def _agents_diagnosis(rows: dict[tuple, _RowEvidence]) -> _Diagnosis:
             else:
                 summaries.append(_CostSummary(session_id, cost))
     totals: dict[Any, _Total] = {}
-    for summary in stream_usage._by_cost(tuple(summaries)):
+    for summary in bindings.records._by_cost(tuple(summaries)):
         totals.setdefault(summary.session_id, _Total()).add(summary.cost_usd)
     for session_id, total in totals.items():
         if session_id not in unranked and _cannot_be_added(total):
@@ -3169,7 +3166,9 @@ def _agents_diagnosis(rows: dict[tuple, _RowEvidence]) -> _Diagnosis:
     left_out = tuple(
         _LeftOut(
             session_id=session_id,
-            figures_not_added_up=tuple(_FIGURES[index] for index in sorted(failed[session_id])),
+            figures_not_added_up=tuple(
+                bindings.values.SUMMED_FIELDS[index] for index in sorted(failed[session_id])
+            ),
             models_not_compared=session_id in models,
         )
         for session_id in failed

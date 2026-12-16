@@ -53,8 +53,7 @@ from pathlib import Path
 from typing import Any
 
 from ka_telemetry import stream_paths
-
-__version__ = "0.3.0"
+from ka_telemetry._version import __version__
 
 EVENT_API_REQUEST = "api_request"
 EVENT_SUBAGENT_COMPLETED = "subagent_completed"
@@ -87,9 +86,6 @@ SUMMED_FIELDS = (
     "cost_usd",
     "duration_ms",
 )
-
-
-# ── A value is read whatever envelope it arrives in ──────────────────────────
 
 
 def decode_value(value: dict[str, Any] | None) -> Any:
@@ -169,8 +165,7 @@ def _has_array_or_object_key(attrs: Any) -> bool:
     boolean, string or `null` key is not one: it is read as it always was. `attrs` is `None` or
     something a `for` loop accepts; a caller that cannot say so checks that first."""
     return any(
-        isinstance(attr, dict) and isinstance(attr.get("key"), (list, dict))
-        for attr in attrs or []
+        isinstance(attr, dict) and isinstance(attr.get("key"), (list, dict)) for attr in attrs or []
     )
 
 
@@ -209,91 +204,15 @@ def read_log_lines(lines: list[str]) -> LogLines:
     whose `key` is absent or `null`. A `body` naming no `resourceLogs`, and an empty or `null`
     container, are not counted."""
 
-    def is_wrong_kind(container: Any, kind: type) -> bool:
-        return container is not None and not isinstance(container, kind)
+    from ka_telemetry import _stream_read
 
-    def is_stray(entries: Any) -> bool:
-        """Whether the array `entries` (`None` reads as empty) holds an entry that is not an
-        object, `null` included."""
-        return any(not isinstance(entry, dict) for entry in entries or [])
-
-    def has_unusable_attribute(attributes: Any) -> bool:
-        """Whether the `attributes` list holds an entry that is not an object, an object whose
-        `key` is absent or `null`, or one whose `key` is an array or an object."""
-        return (
-            is_stray(attributes)
-            or any(attribute.get("key") is None for attribute in attributes or [])
-            or _has_array_or_object_key(attributes)
-        )
-
-    def has_unreadable_shape(body: dict) -> bool:
-        """Whether any container place under `body` holds the wrong kind, any array it walks
-        holds an entry that is not an object, or any attribute it visits has no usable `key`.
-        The line is accepted or rejected before any of it is flattened."""
-        resource_logs = body.get("resourceLogs")
-        if is_wrong_kind(resource_logs, list) or is_stray(resource_logs):
-            return True
-        for resource_log in resource_logs or []:
-            resource = resource_log.get("resource")
-            if is_wrong_kind(resource, dict):
-                return True
-            resource_attributes = (resource or {}).get("attributes")
-            if is_wrong_kind(resource_attributes, list):
-                return True
-            if has_unusable_attribute(resource_attributes):
-                return True
-            scope_logs = resource_log.get("scopeLogs")
-            if is_wrong_kind(scope_logs, list) or is_stray(scope_logs):
-                return True
-            for scope_log in scope_logs or []:
-                log_records = scope_log.get("logRecords")
-                if is_wrong_kind(log_records, list) or is_stray(log_records):
-                    return True
-                for log_record in log_records or []:
-                    record_attributes = log_record.get("attributes")
-                    if is_wrong_kind(record_attributes, list):
-                        return True
-                    if has_unusable_attribute(record_attributes):
-                        return True
-        return False
-
-    records: list[LogRecord] = []
-    skipped = 0
-    for raw_line in lines:
-        line = raw_line.strip()
-        if not line:
-            continue
-        try:
-            outer = json.loads(line)
-        except (ValueError, TypeError):
-            skipped += 1
-            continue
-        if not isinstance(outer, dict):
-            skipped += 1
-            continue
-        body = outer.get("body")
-        if not isinstance(body, dict) or not body:
-            skipped += 1
-            continue
-        if has_unreadable_shape(body):
-            skipped += 1
-            continue
-        for resource_log in body.get("resourceLogs") or []:
-            resource_attrs = _flatten_attributes(
-                (resource_log.get("resource") or {}).get("attributes")
-            )
-            for scope_log in resource_log.get("scopeLogs") or []:
-                for log_record in scope_log.get("logRecords") or []:
-                    records.append(
-                        LogRecord(
-                            record_attrs=_flatten_attributes(log_record.get("attributes")),
-                            resource_attrs=resource_attrs,
-                        )
-                    )
-    return LogLines(records=tuple(records), skipped=skipped)
-
-
-# ── A label prefix is chosen, never assumed ──────────────────────────────────
+    return _stream_read.read_log_lines(
+        lines,
+        record_factory=LogRecord,
+        result_factory=LogLines,
+        flatten_attributes=_flatten_attributes,
+        has_array_or_object_key=_has_array_or_object_key,
+    )
 
 
 class PrefixProblem(Enum):
@@ -325,9 +244,6 @@ def validate_prefix(prefix: str | None) -> None:
     problem = check_prefix(prefix)
     if problem is not None:
         raise ValueError(f"invalid label prefix {prefix!r}: {problem.value}")
-
-
-# ── One row per agent ────────────────────────────────────────────────────────
 
 
 def _attr(record: LogRecord, key: str) -> Any:
@@ -506,7 +422,9 @@ def agent_rows(
     validate_prefix(prefix)
     groups: dict[tuple, list[LogRecord]] = {}
     for record in api_request_records(records, where, prefix=prefix):
-        groups.setdefault(_stream_read._row_key(record, prefix), []).append(record)
+        groups.setdefault(
+            _stream_read._row_key(record, prefix, label_attrs=_label_attrs), []
+        ).append(record)
 
     rows = []
     for key, group in groups.items():
@@ -696,9 +614,7 @@ def _parse_metric_lines(lines: list[str] | None) -> _ParsedMetrics:
             ):
                 invalid_by_session[session_id] = invalid_by_session.get(session_id, 0) + 1
             points.append(MetricPoint(attrs=attrs, value=float(as_number(raw_value))))
-    return _ParsedMetrics(
-        MetricLines(points=tuple(points), skipped=skipped), invalid_by_session
-    )
+    return _ParsedMetrics(MetricLines(points=tuple(points), skipped=skipped), invalid_by_session)
 
 
 def read_metric_lines(lines: list[str] | None) -> tuple[MetricPoint, ...]:
@@ -908,9 +824,6 @@ def subagent_rows(records: tuple[LogRecord, ...]) -> tuple[SubagentRow, ...]:
     return tuple(sorted(rows, key=_stream_read._subagent_sort_key))
 
 
-# ── `--compare ATTR A B` ─────────────────────────────────────────────────────
-
-
 @dataclass(frozen=True)
 class CompareTotals:
     """The four token classes, `cost_usd` and `duration_ms`, summed over one `--compare` group's
@@ -990,7 +903,12 @@ def _compare_group(
     from ka_telemetry import _stream_read
 
     return _stream_read._compare_group_of(
-        value, run_count, totals, _invalid_value_counts(matching)
+        value,
+        run_count,
+        totals,
+        _invalid_value_counts(matching),
+        totals_factory=CompareTotals,
+        group_factory=CompareGroup,
     )
 
 
@@ -1019,10 +937,8 @@ def compare(
         b_value,
         _compare_group(filtered, attr, a_value, prefix),
         _compare_group(filtered, attr, b_value, prefix),
+        result_factory=CompareResult,
     )
-
-
-# ── Reading the stream ───────────────────────────────────────────────────────
 
 
 class ReadState(str, Enum):
@@ -1061,21 +977,24 @@ class Files:
     cannot be read."""
 
     def read_outcome(self, path: Path) -> ReadOutcome:
-        # Imported here and not at module level: `_stream_read` imports this module at its top, so
-        # a module-level import back would cycle at load time. `_stream_read` is this module's own
-        # private implementation, not another reader, and the package's import-boundary test
-        # (tests/test_package.py) names it as the one package module this one may import besides
-        # `stream_paths`.
         from ka_telemetry import _stream_read
 
-        return _stream_read._legacy_read_outcome(self, path)
+        return _stream_read._legacy_read_outcome(
+            self,
+            path,
+            read_state=ReadState.READ,
+            failed_read_state=_failed_read_state,
+            outcome_factory=ReadOutcome,
+        )
 
     def _fold_outcome(self, path: Path, new_fold: Any) -> Any:
         """The reports' read: `path` once, a line at a time, into a fold from `new_fold()` that is
         handed back only when the file was read to its end and closed. Private to the reader."""
         from ka_telemetry import _stream_read  # see `read_outcome`
 
-        return _stream_read._fold_outcome(self, path, new_fold)
+        return _stream_read._fold_outcome(
+            self, path, new_fold, read_state=ReadState.READ, failed_read_state=_failed_read_state
+        )
 
     def fold_outcome(self, path: Path, new_fold: Any) -> Any:
         """The line-by-line read, offered to a caller that holds no private name: `path` once, a
@@ -1132,6 +1051,68 @@ class Reader:
 
     files: Files
     directory: Path
+
+    @property
+    def _inputs(self) -> Any:
+        """Capture the facade's current operations for this attempt."""
+        from ka_telemetry import _stream_read
+
+        def is_default_port(files: Files) -> bool:
+            if type(files) is not Files or "read_outcome" in vars(files):
+                return False
+            code = getattr(vars(Files).get("read_outcome"), "__code__", None)
+            return (
+                code is not None
+                and code.co_qualname == "Files.read_outcome"
+                and code.co_filename == __file__
+            )
+
+        return _stream_read.ReaderBindings(
+            records=_stream_read.RecordOperations(
+                _attr=_attr,
+                _by_cost=_by_cost,
+                _cost_datapoints=_cost_datapoints,
+                _flatten_attributes=_flatten_attributes,
+                _invalid_costs_by_session=_invalid_costs_by_session,
+                _is_label=_is_label,
+                _label_attrs=_label_attrs,
+                _number_or_none=_number_or_none,
+                _parse_metric_lines=_parse_metric_lines,
+                _report_value=_report_value,
+                _run_key=_run_key,
+                _shown_sessions_only=_shown_sessions_only,
+                api_request_records=api_request_records,
+                as_number=as_number,
+                metrics_check=metrics_check,
+                read_log_lines=read_log_lines,
+                subagent_records=subagent_records,
+                EVENT_API_REQUEST=EVENT_API_REQUEST,
+                EVENT_SUBAGENT_COMPLETED=EVENT_SUBAGENT_COMPLETED,
+            ),
+            values=_stream_read.ValueFactories(
+                AgentRow=AgentRow,
+                CompareGroup=CompareGroup,
+                CompareResult=CompareResult,
+                CompareTotals=CompareTotals,
+                MetricPoint=MetricPoint,
+                SessionMetricsCheck=SessionMetricsCheck,
+                StreamReport=StreamReport,
+                SubagentRow=SubagentRow,
+                SUMMED_FIELDS=SUMMED_FIELDS,
+                SUBAGENT_FIELDS=SUBAGENT_FIELDS,
+                ReportResult=ReportResult,
+            ),
+            rows=_stream_read.RowInputs(fields=SUMMED_FIELDS, attr=_attr, as_number=as_number),
+            read=_stream_read.ReadInputs(
+                states=ReadState,
+                ReadOutcome=ReadOutcome,
+                _failed_read_state=_failed_read_state,
+                _FAILED_METRICS_STATES=_FAILED_METRICS_STATES,
+                LOGS_FILE=LOGS_FILE,
+                METRICS_FILE=METRICS_FILE,
+                is_default_port=is_default_port,
+            ),
+        )
 
 
 def build_reader(directory: Path | str | None = None) -> Reader:
@@ -1199,6 +1180,9 @@ def _shown_checks(
         metrics.lines.points,
         metrics.invalid_cost_values_by_session,
         {row.session_id for row in shown_rows},
+        invalid_costs=_invalid_costs_by_session,
+        check_metrics=metrics_check,
+        check_factory=SessionMetricsCheck,
     )
 
 
@@ -1236,7 +1220,9 @@ def read_report_result(
     validate_prefix(prefix)
     from ka_telemetry import _stream_read  # see `Files.read_outcome`
 
-    return _stream_read._read_report(reader, prefix=prefix, where=where, comparison=comparison)
+    return _stream_read._read_report(
+        reader, prefix=prefix, where=where, comparison=comparison, bindings=reader._inputs
+    )
 
 
 def agent_session_matches(session_ids: tuple[str, ...], reader: Reader) -> tuple[str, ...]:
@@ -1276,7 +1262,7 @@ def agent_session_matches(session_ids: tuple[str, ...], reader: Reader) -> tuple
     swallows nothing."""
     from ka_telemetry import _stream_read  # see `Files.read_outcome`
 
-    return _stream_read._agent_session_matches(session_ids, reader)
+    return _stream_read._agent_session_matches(session_ids, reader, bindings=reader._inputs)
 
 
 def read_report(
@@ -1314,8 +1300,7 @@ SKIPPED_LINES_MEMBER = "skipped_lines"
 # `check` has no earlier count and says "skipped" alone. Both name the totals check the lines were
 # left out of.
 AGENTS_METRIC_COVERAGE = (
-    "Unreadable lines in metrics.jsonl, also skipped and left out of the totals check: "
-    "{count}."
+    "Unreadable lines in metrics.jsonl, also skipped and left out of the totals check: {count}."
 )
 CHECK_METRIC_COVERAGE = (
     "Unreadable lines in metrics.jsonl, skipped and left out of the totals check: {count}."
@@ -1873,9 +1858,7 @@ def _render_compare(result: CompareResult, omit_unaddable: bool) -> list[str]:
     return lines
 
 
-def _compare_group_json(
-    group: CompareGroup | None, omit_unaddable: bool
-) -> dict[str, Any] | None:
+def _compare_group_json(group: CompareGroup | None, omit_unaddable: bool) -> dict[str, Any] | None:
     """One `--compare` side keyed for `--json` — the figures the table prints, or `None` for a
     value that matched no runs. A figure that is `None` prints as `null` with its member kept
     when `omit_unaddable`, and raises otherwise. `invalid_values` comes last, only when a count
@@ -2533,6 +2516,7 @@ def main(argv: list[str] | None = None) -> int:
         model_policy=policy,
         omit_structured_row_keys=True,
         omit_structured_group_keys=True,
+        bindings=Reader(files=None, directory=Path("."))._inputs,
     ) as attempt:
         try:
             result = attempt.original()
@@ -2912,6 +2896,7 @@ def check_main(argv: list[str] | None = None) -> int:
         model_policy=_ModelPolicy.CHECK,
         omit_structured_row_keys=True,
         omit_structured_group_keys=True,
+        bindings=Reader(files=None, directory=Path("."))._inputs,
     ) as attempt:
         try:
             result = attempt.original()

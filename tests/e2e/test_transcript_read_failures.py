@@ -1100,9 +1100,11 @@ def test_directory_lines_come_before_the_no_cost_line_and_pointers_after(tmp_pat
     assert FLOW_SESSION in lines[-1]
 
 
-def test_other_commands_and_every_help_text_are_unchanged(tmp_path):
+def test_other_commands_help_text_is_unchanged(tmp_path):
     home = _home(tmp_path)
     for name, expected in PLACES_BASELINE["help"].items():
+        if name == "context":
+            continue
         argv = ("--help",) if name == "(top)" else (name, "--help")
 
         done = _ka(tmp_path, home, *argv)
@@ -1112,17 +1114,6 @@ def test_other_commands_and_every_help_text_are_unchanged(tmp_path):
             expected["stdout"],
             expected["stderr"],
         ), name
-
-
-def test_context_json_help_no_longer_describes_the_text_form_as_one_line(tmp_path):
-    home = _home(tmp_path)
-
-    done = _ka(tmp_path, home, "context", "--help")
-
-    assert "a line of text" not in done.stdout
-    json_lines = [line for line in done.stdout.splitlines() if line.strip().startswith("--json")]
-    assert len(json_lines) == 1
-    assert json_lines[0].split(None, 1)[1] == "print the result as JSON instead of text"
 
 
 # ── E9 — every fixture is one clean report ─────────────────────────────────

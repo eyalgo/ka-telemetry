@@ -4,6 +4,20 @@ Each entry records a change to what a user of a fresh clone installs, runs, type
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-16
+
+### Added
+
+- **ka-telemetry** — Run `ka-telemetry context TRANSCRIPT --format codex` to read a Codex transcript as text or with `--json`. The library also accepts `transcript_format="codex"` in `read_context`. Both report the latest accepted usage record's input count, with nothing added, and keep a recorded zero. Both formats now give a reason when the measurement is unavailable and report file and record coverage. The README documents the Codex command and its limits.
+
+- **ka-telemetry** — The library can return the latest measured request input from a Codex reading: the input count of its last accepted record, with nothing added. An empty reading or a last record with no input count gives unknown, even when an earlier record has one; a recorded zero stays zero. This is a recorded request measurement, not a live token count or a match for Codex's context-window percentage. No ka-telemetry command uses it, and the README describes its limits.
+
+- **ka-telemetry** — The library has a reader for the token usage in a Codex transcript. You give it the transcript's lines, and for each token-count record Codex wrote it returns that record's usage for Codex's latest request: input, cached input, cache-write input, output, reasoning output and total tokens, kept apart from the running total Codex keeps beside them. A count a record does not carry stays unknown rather than zero, and each line it cannot read is counted as unreadable. No ka-telemetry command uses this reader yet, and the README's Other providers section says so.
+
+### Fixed
+
+- **ka-telemetry** — A Claude Code response with only output counts now gives an unavailable input measurement instead of zero, in the library and the `context` command.
+
 ## [0.3.0] - 2026-11-05
 
 ### Added

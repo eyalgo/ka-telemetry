@@ -4,7 +4,7 @@
 `runs`, `steps`, `receive`, `agents`, `check` and `turn-on` hand their arguments to the module's
 own `main`, so each keeps its own parser and nothing is parsed twice. `context` is the one command
 with no `main` of its own: it wires the filesystem port here, calls `context_gauge.read_context`
-with `context_gauge.current_context` as its size reader, and prints the size, what could not be
+with the explicitly selected transcript format, and prints the size, what could not be
 read and the coverage the reading observed. No counting, grouping, parsing or storing is done in
 this module.
 """
@@ -98,68 +98,138 @@ def _context_parser() -> run_usage.CommandParser:
         prog="ka-telemetry context",
         next_step="Run `ka-telemetry context --help` to see what it accepts.",
         description=(
-            "Reports the current context size of one Claude Code transcript: the input, "
-            "cache-read and cache-write tokens of the last response in it, added together. "
-            "Output tokens are not part of it."
+            "Reports a measurement from one transcript. For Claude Code, the context "
+            "size is the input, cache-read and cache-write tokens of the latest "
+            "response with usage, added together when at least one of those counts is "
+            "usable. Output tokens are not part of it. For Codex, the latest measured "
+            "request input is the input count of the latest accepted usage record, "
+            "with nothing added. A recorded zero is a measurement. If the measurement "
+            "is unavailable, the report explains why. The report also states whether "
+            "the transcript was read, how many records were read and how many lines "
+            "were unreadable."
         ),
     )
     parser.add_argument(
         "transcript",
         metavar="TRANSCRIPT",
-        help="path to a transcript file, named <session id>.jsonl",
+        help="Read the transcript at this path.",
     )
     parser.add_argument(
-        "--json", action="store_true", help="print the result as JSON instead of text"
+        "--json", action="store_true", help="Print the result as JSON instead of text."
+    )
+    parser.add_argument(
+        "--format", choices=[item.value for item in context_gauge.ContextFormat],
+        default="claude",
+        help=(
+            "Select claude for Claude Code or codex for Codex. Omitting this option "
+            "selects claude. The format is not detected from the path or contents."
+        ),
     )
     return parser
 
 
 def build_files() -> run_usage.Files:
-    """The filesystem port the context command reads through. The one place this module makes it."""
+    """The filesystem port the context command reads through."""
     return run_usage.Files()
 
 
 def context_size_reader(path: Path, files: run_usage.Files) -> int | None:
-    """The size reader `read_context` is wired with: the scalar `current_context`, so the size
-    arithmetic stays in `context_gauge` and is never restated here."""
+    """Legacy scalar adapter; the format-aware command delegates directly to the gauge."""
     return context_gauge.current_context(path, files)
 
 
-# The words are `change_text.md`'s, each line whole so none is assembled from fragments.
-_CONTEXT_SIZE_KNOWN = "Context size: {size} tokens"
-_CONTEXT_SIZE_UNKNOWN = "Context size: unknown — no assistant usage read from {path}"
-_CONTEXT_LINES_SKIPPED_ONE = " — 1 unreadable line skipped in this transcript"
-_CONTEXT_LINES_SKIPPED_MANY = " — {line_count} unreadable lines skipped in this transcript"
-_CONTEXT_NOT_OPENED = (
-    "Context size: unknown — the transcript {path} could not be opened. "
-    "Run this command again once it can be read."
-)
+_CONTEXT_KNOWN = {
+    ("claude", 0): (
+        "Context size: {size} tokens"
+    ),
+    ("claude", 1): (
+        "Context size: {size} tokens — 1 unreadable line skipped in this transcript"
+    ),
+    ("claude", 2): (
+        "Context size: {size} tokens — {line_count} unreadable lines skipped in this "
+        "transcript"
+    ),
+    ("codex", 0): (
+        "Latest measured request input: {size} tokens"
+    ),
+    ("codex", 1): (
+        "Latest measured request input: {size} tokens — 1 unreadable line skipped in "
+        "this transcript"
+    ),
+    ("codex", 2): (
+        "Latest measured request input: {size} tokens — {line_count} unreadable lines "
+        "skipped in this transcript"
+    ),
+}
+
+_CONTEXT_UNAVAILABLE = {
+    ("claude", "file_missing"): (
+        "Context size: unavailable — nothing was there when ka-telemetry went to read "
+        "{path}. Run this command again with the path to a transcript file."
+    ),
+    ("claude", "file_unreadable"): (
+        "Context size: unavailable — ka-telemetry could not read {path}. Check that "
+        "this path names a readable transcript file, then run this command again."
+    ),
+    ("claude", "no_usage"): (
+        "Context size: unavailable — no Claude Code usage was read from {path}. Check "
+        "that you selected the transcript's format and supplied the intended path, "
+        "then run this command again."
+    ),
+    ("claude", "latest_usage_missing_input"): (
+        "Context size: unavailable — the latest Claude Code response with usage in "
+        "{path} has no usable input, cache-read or cache-write count. Read a "
+        "transcript whose latest response with usage includes at least one of those "
+        "counts; an earlier response's count is not used."
+    ),
+    ("codex", "file_missing"): (
+        "Latest measured request input: unavailable — nothing was there when "
+        "ka-telemetry went to read {path}. Run this command again with the path to a "
+        "transcript file."
+    ),
+    ("codex", "file_unreadable"): (
+        "Latest measured request input: unavailable — ka-telemetry could not read "
+        "{path}. Check that this path names a readable transcript file, then run this "
+        "command again."
+    ),
+    ("codex", "no_usage"): (
+        "Latest measured request input: unavailable — no Codex usage was read from "
+        "{path}. Check that you selected the transcript's format and supplied the "
+        "intended path, then run this command again."
+    ),
+    ("codex", "latest_usage_missing_input"): (
+        "Latest measured request input: unavailable — the latest accepted Codex usage "
+        "record in {path} has no usable input count. Read a transcript whose latest "
+        "accepted usage record includes input; an earlier record's input is not used."
+    ),
+}
 
 
 _CONTEXT_FIGURES = (
-    "Transcripts read: {files_read}. Records read: {records_read}. "
-    "Unreadable lines: {unreadable_lines}."
+    "Transcripts read: {files_read}. Records read: {records_read}. Unreadable lines: "
+    "{unreadable_lines}."
 )
 _CONTEXT_FILE_READ = "ka-telemetry read {file} to its end, so no file was left unread."
-_CONTEXT_NOT_READ_FAILED = "Not read: {file} — ka-telemetry could not read it: {reason}."
+_CONTEXT_NOT_READ_FAILED = (
+    "Not read: {file} — ka-telemetry could not read it: {reason}. Check that this "
+    "path names a readable transcript file, then run this command again."
+)
 _CONTEXT_NOT_READ_NOTHING_THERE = (
-    "Not read: {file} — nothing was there when ka-telemetry went to read it. "
-    "Run this command again with the path to a transcript file."
+    "Not read: {file} — nothing was there when ka-telemetry went to read it. Run this "
+    "command again with the path to a transcript file."
 )
 
 
 def _context_first_line(reading: context_gauge.ContextReading, transcript: str) -> str:
-    if reading.unreadable_transcripts:
-        return _CONTEXT_NOT_OPENED.format(path=transcript)
+    selected = reading.transcript_format.value
     if reading.context_size is None:
-        line = _CONTEXT_SIZE_UNKNOWN.format(path=transcript)
-    else:
-        line = _CONTEXT_SIZE_KNOWN.format(size=reading.context_size)
-    if reading.unreadable_lines == 1:
-        line += _CONTEXT_LINES_SKIPPED_ONE
-    elif reading.unreadable_lines > 1:
-        line += _CONTEXT_LINES_SKIPPED_MANY.format(line_count=reading.unreadable_lines)
-    return line
+        return _CONTEXT_UNAVAILABLE[(selected, reading.unavailable_reason.value)].format(
+            path=transcript
+        )
+    count = min(reading.unreadable_lines, 2)
+    return _CONTEXT_KNOWN[(selected, count)].format(
+        size=reading.context_size, line_count=reading.unreadable_lines
+    )
 
 
 def _context_statement(reading: context_gauge.ContextReading, transcript: str) -> list[str]:
@@ -205,7 +275,7 @@ def _context_coverage(reading: context_gauge.ContextReading, transcript: str) ->
 def _context(argv: list[str]) -> int:
     args = _context_parser().parse_args(argv)
     reading = context_gauge.read_context(
-        Path(args.transcript), build_files(), size_reader=context_size_reader
+        Path(args.transcript), build_files(), transcript_format=args.format
     )
 
     if args.json:
@@ -216,6 +286,11 @@ def _context(argv: list[str]) -> int:
         }
         if reading.unreadable_transcripts:
             payload["unreadable_transcripts"] = reading.unreadable_transcripts
+        if reading.transcript_format is context_gauge.ContextFormat.CODEX:
+            payload["transcript_format"] = "codex"
+            payload["measurement"] = "latest_request_input"
+        if reading.unavailable_reason is not None:
+            payload["unavailable_reason"] = reading.unavailable_reason.value
         payload["coverage"] = _context_coverage(reading, args.transcript)
         print(json.dumps(payload, indent=2))
     else:

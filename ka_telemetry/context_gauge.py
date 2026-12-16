@@ -1,54 +1,60 @@
-"""context_gauge — how large a run's context is right now.
-
-A caller that wants to know how full a run's context is needs one number: the size of the context
-the run's latest request carried. `run_usage` sums a run's spend per class over the whole
-transcript, which is the wrong figure for this: the cache classes repeat on every request, so a
-sum over responses counts the same context once per turn. The current context is the **last**
-response's `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`, and nothing
-else. `output_tokens` is what the response produced, not what it was given, so it is left out.
-
-The de-duplication per `message.id` and the tolerance of a half-written final line are
-`run_usage.usage_records`'s, reused rather than restated: a transcript is read while its own run
-is still writing to it. This module takes no arguments and prints nothing.
-"""
+"""Measure one explicitly selected transcript while keeping coverage independent of usage."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
 
-from ka_telemetry import run_usage
+from ka_telemetry import codex_usage, run_usage
 
 _CONTEXT_CLASSES = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
 
 
-def current_context(path: Path, files: run_usage.Files) -> int | None:
-    """The three input classes of the newest API response in `path`, summed, or `None` when the
-    transcript is unreadable or holds no assistant usage.
+class ContextFormat(str, Enum):
+    """The caller's explicit choice of transcript reader."""
 
-    A class the response does not carry counts as 0, so a response that never wrote the cache
-    still gives a number rather than hiding the ones it did carry.
+    CLAUDE = "claude"
+    CODEX = "codex"
+
+
+class ContextUnavailableReason(str, Enum):
+    """Why a context measurement is absent, independently of read completeness."""
+
+    FILE_MISSING = "file_missing"
+    FILE_UNREADABLE = "file_unreadable"
+    NO_USAGE = "no_usage"
+    LATEST_USAGE_MISSING_INPUT = "latest_usage_missing_input"
+    MEASUREMENT_UNAVAILABLE = "measurement_unavailable"
+
+
+def _claude_input(usage: dict | None) -> int | None:
+    if usage is None:
+        return None
+    counts = [usage.get(name) for name in _CONTEXT_CLASSES]
+    usable = [count for count in counts if type(count) is int and count >= 0]
+    return sum(usable) if usable else None
+
+
+def current_context(path: Path, files: run_usage.Files) -> int | None:
+    """Sum usable input classes of the latest distinct Claude response with usage.
+
+    A recorded zero is measured; no usable input class means no measurement. This scalar
+    convenience needs only the supplied port's `read_lines` method.
     """
     latest_usage = None
     for usage, _model, _timestamp in run_usage.usage_records(path, files):
         latest_usage = usage
-    if latest_usage is None:
-        return None
-    return sum(latest_usage.get(name) or 0 for name in _CONTEXT_CLASSES)
+    return _claude_input(latest_usage)
 
 
 @dataclass(frozen=True)
 class ContextReading:
-    """What one transcript came to for `context`: its `context_size` (`None` when no assistant
-    usage was read), how many of its lines could not be read, and `1` in `unreadable_transcripts`
-    when something is at the path and it could not be opened. A transcript with nothing at its
-    path is `(None, 0, 0)`: absent, which is not a file that could not be opened.
+    """Measurement, read diagnostics and observation-only format and coverage metadata.
 
-    `file_coverage` is what the same one read came to for the report's coverage statement: the
-    file read to its end and the records it held, or the file not read and why. A transcript with
-    no assistant usage is still a file read, so the size being unknown never decides it. It is
-    observation only: construction leaves it out, and it is not part of equality."""
+    Keyword-only observations stay outside equality to preserve legacy positional readings.
+    """
 
     context_size: int | None
     unreadable_lines: int = 0
@@ -56,12 +62,16 @@ class ContextReading:
     file_coverage: run_usage.FileCoverage = field(
         default=run_usage.FileCoverage(), kw_only=True, compare=False
     )
+    transcript_format: ContextFormat = field(
+        default=ContextFormat.CLAUDE, kw_only=True, compare=False
+    )
+    unavailable_reason: ContextUnavailableReason | None = field(
+        default=None, kw_only=True, compare=False
+    )
 
 
 class _Snapshot:
-    """The one completed read of a transcript, handed back as the `read_lines` seam
-    `run_usage.usage_records` reads through. It reaches no filesystem, so every pass over the
-    snapshot reads memory."""
+    """Replay a completed read without reaching the filesystem again."""
 
     def __init__(self, lines: tuple[str, ...]):
         self._lines = lines
@@ -70,23 +80,58 @@ class _Snapshot:
         return list(self._lines)
 
 
+def _missing_measurement_reason(
+    size: int | None, has_usage: bool,
+) -> ContextUnavailableReason | None:
+    if size is not None:
+        return None
+    if not has_usage:
+        return ContextUnavailableReason.NO_USAGE
+    return ContextUnavailableReason.LATEST_USAGE_MISSING_INPUT
+
+
+def _read_claude(
+    path: Path,
+    lines: tuple[str, ...],
+    size_reader: Callable[[Path, run_usage.Files], int | None] | None,
+) -> ContextReading:
+    snapshot = _Snapshot(lines)
+    counter = run_usage.UnreadableLines()
+    records = run_usage.RecordsRead()
+    latest_usage = None
+    for usage, _model, _timestamp in run_usage.usage_records(
+        path, snapshot, unreadable_lines=counter, records_read=records
+    ):
+        latest_usage = usage
+    size = _claude_input(latest_usage)
+    reason = _missing_measurement_reason(size, latest_usage is not None)
+    if size_reader is not None:
+        measured = size_reader(path, snapshot)
+        if measured is None and size is not None:
+            reason = ContextUnavailableReason.MEASUREMENT_UNAVAILABLE
+        elif measured is not None:
+            reason = None
+        size = measured
+    return ContextReading(
+        size, counter.count,
+        file_coverage=run_usage.FileCoverage(files_read=1, records_read=records.count),
+        unavailable_reason=reason,
+    )
+
+
 def read_context(
     path: Path,
     files: run_usage.Files,
     *,
-    size_reader: Callable[[Path, run_usage.Files], int | None],
+    transcript_format: ContextFormat | str = ContextFormat.CLAUDE,
+    size_reader: Callable[[Path, run_usage.Files], int | None] | None = None,
 ) -> ContextReading:
-    """The context size of `path` together with what could not be read, from one read of it.
+    """Read once, then return the selected format's measurement or its absence reason.
 
-    The transcript is opened once, through `files.read_outcome`. A completed read is replayed
-    from memory twice: `size_reader` — which owns which response sets the size, and is given the
-    snapshot as its `files` — gives the size, and `run_usage.usage_records` with a fresh counter
-    gives the number of lines it could not read and the records it accepted, which become the
-    reading's `file_coverage`. A read that did not complete names the file not read, with the
-    reason `run_usage.file_not_read` derives from the one outcome. `size_reader` is required and
-    has no default, so the size arithmetic stays where `current_context` keeps it and is never
-    restated here.
+    Unsupported formats raise ValueError before I/O. The optional legacy Claude callback is
+    called once on the same captured bytes. Codex always uses its parser's latest input.
     """
+    selected = ContextFormat(transcript_format)
     outcome = files.read_outcome(path)
     if outcome.lines is None:
         return ContextReading(
@@ -95,17 +140,17 @@ def read_context(
             file_coverage=run_usage.FileCoverage(
                 files_not_read=(run_usage.file_not_read(path, (outcome,)),)
             ),
+            transcript_format=selected,
+            unavailable_reason=(ContextUnavailableReason.FILE_MISSING if outcome.missing
+                                else ContextUnavailableReason.FILE_UNREADABLE),
         )
-    snapshot = _Snapshot(outcome.lines)
-    context_size = size_reader(path, snapshot)
-    counter = run_usage.UnreadableLines()
-    records = run_usage.RecordsRead()
-    for _record in run_usage.usage_records(
-        path, snapshot, unreadable_lines=counter, records_read=records
-    ):
-        pass
+    if selected is ContextFormat.CLAUDE:
+        return _read_claude(path, outcome.lines, size_reader)
+    reading = codex_usage.parse_usage(outcome.lines)
+    size = codex_usage.latest_request_input(reading)
     return ContextReading(
-        context_size=context_size,
-        unreadable_lines=counter.count,
-        file_coverage=run_usage.FileCoverage(files_read=1, records_read=records.count),
+        size, reading.unreadable_lines,
+        file_coverage=run_usage.FileCoverage(files_read=1, records_read=reading.records_read),
+        transcript_format=selected,
+        unavailable_reason=_missing_measurement_reason(size, bool(reading.usages)),
     )

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ka-telemetry"
-version = "0.3.0"
+dynamic = ["version"]
 description = "Receives the telemetry stream Claude Code can send, reads the transcripts it keeps on this machine, and reports the tokens they record."
 readme = "README.md"
 authors = [{ name = "Eyal Golan" }]
@@ -42,7 +42,20 @@ ka-telemetry = "ka_telemetry.cli:main"
 # Only the import package is installed; tests/ stay out of the artifact.
 packages = ["ka_telemetry"]
 
+[tool.setuptools.dynamic]
+version = {attr = "ka_telemetry._version.__version__"}
+
 [tool.pytest.ini_options]
 # Puts the product root on sys.path, so `pytest tests/` runs from a checkout with nothing installed.
 pythonpath = ["."]
 testpaths = ["tests"]
+
+[tool.importlinter]
+root_packages = ["ka_telemetry"]
+include_external_packages = false
+exclude_type_checking_imports = false
+
+[[tool.importlinter.contracts]]
+name = "ka_telemetry has no import cycles"
+type = "acyclic_siblings"
+ancestors = ["ka_telemetry"]
